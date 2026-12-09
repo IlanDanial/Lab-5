@@ -1,0 +1,26 @@
+# Build outputs (the lab says not to submit compiled binaries)
+*.o
+*.exe
+bin/
+
+# Slurm stdout/stderr (run.slurm also keeps everything in logs/)
+slurm-*.out
+slurm-*.err
+
+# Course-supplied materials (not my work)
+*.pdf
+*.zip
+
+# Downloaded catalogs (tools/fetch_catalog.py gets them again)
+data/
+
+# Local-only notes and drafts, never pushed
+private/
+report.md
+
+# IDE and OS files
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
+__pycache__/
