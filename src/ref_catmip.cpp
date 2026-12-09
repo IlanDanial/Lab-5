@@ -109,8 +109,7 @@ void cat_summarize(const double* grain, const double* abund, const double* llk, 
 void reference_catmip(const Problem& pb, const Params& p, const CatOpts& o, std::vector<CatResult>& out,
                       std::vector<double>* final_grain, std::vector<double>* final_abund, std::vector<double>* final_llk) {
   const int A = p.A, L = p.L, E = p.E, nm = o.nm;
-  CatTab<double> tb = {pb.n.data(), pb.k.data(), pb.rho.data(), pb.lambda.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
-                       E, L, pb.normalize ? pb.lref : -1, 0};
+  CatTab<double> tb = {pb.n.data(), pb.k.data(), pb.rho.data(), pb.lambda.data(), E, L, pb.normalize ? pb.lref : -1};
   out.assign(A, CatResult());
   if (final_grain) { final_grain->resize((size_t)A * nm * E); final_abund->resize((size_t)A * nm * E); final_llk->resize((size_t)A * nm); }
   std::vector<double> grain((size_t)nm * E), abund((size_t)nm * E), g2((size_t)nm * E), a2((size_t)nm * E), l2(nm);

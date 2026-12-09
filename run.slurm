@@ -77,7 +77,7 @@ check_case() {   # check_case <binary> <args...>: every VERIFY line in the outpu
     FAILS=$((FAILS + 1)); echo ">>> FAIL: $*" | tee -a "$LOGDIR/correctness.log"
   fi
 }
-section "Correctness: 3 sizes x 2 seeds, all 4 versions each"
+section "Correctness: 3 sizes x 2 seeds, every version"
 for size in "3 1 97 3" "2 1 50 4" "5 1 401 5"; do
   for seed in 1 2; do check_case ./asteroid $size $seed --nm "$CHECK_NM"; done
 done
@@ -88,7 +88,7 @@ for v in 0 1 2 3; do check_case ./asteroid 13 1001 97 4 2 --method brute --versi
 
 section "Compute Sanitizer (ragged size $RAGGED)"
 if run "$LOGDIR/sanitizer.log" compute-sanitizer --tool memcheck --error-exitcode 1 ./asteroid $RAGGED --nm 64 --reps 1; then
-  SAN="PASS (all 4 versions)"
+  SAN="PASS"
 else
   SAN="FAIL"; FAILS=$((FAILS + 1))
 fi
@@ -104,7 +104,7 @@ section "Paper example: one third each olivine, enstatite, anorthite"
 run "$LOGDIR/paper_example.log" ./asteroid 1 1 171 3 1 --input input_lapotre --nm "$NM" --reps "$REPS" \
   --out "$LOGDIR/paper_example.csv" || FAILS=$((FAILS + 1))
 for seed in 2 3; do
-  run "$LOGDIR/paper_example.log" ./asteroid 1 1 171 3 $seed --input input_lapotre --nm "$NM" --reps 1 --cversion 2 \
+  run "$LOGDIR/paper_example.log" ./asteroid 1 1 171 3 $seed --input input_lapotre --nm "$NM" --reps 1 --cversion 0 \
     --out "$LOGDIR/paper_example_seed$seed.csv" || FAILS=$((FAILS + 1))
 done
 
@@ -113,8 +113,8 @@ run "$LOGDIR/timing.log" ./asteroid $BENCH --nm "$NM" --reps "$REPS" || FAILS=$(
 section "Timing: fast-math build, same size (GPU only)"
 run "$LOGDIR/timing_fastmath.log" ./asteroid_fastmath $BENCH --nm "$NM" --reps "$REPS" --skip-ref || FAILS=$((FAILS + 1))
 
-section "All asteroids: $ALL (GPU only, version 2)"
-run "$LOGDIR/timing_all.log" ./asteroid $ALL --nm "$NM" --reps 1 --skip-ref --cversion 2 --out "$LOGDIR/asteroid_fits.csv" \
+section "All asteroids: $ALL (GPU only)"
+run "$LOGDIR/timing_all.log" ./asteroid $ALL --nm "$NM" --reps 1 --skip-ref --cversion 0 --out "$LOGDIR/asteroid_fits.csv" \
   || FAILS=$((FAILS + 1))
 
 # After timing: ncu replays the kernels. 3 stage launches per version are enough.
@@ -122,7 +122,7 @@ section "Nsight Compute"
 NCU_STATUS="ncu not found on PATH"
 if command -v ncu > /dev/null; then
   NCU_STATUS="see ncu_v*.txt"
-  for v in 0 1 2 3; do
+  for v in 0; do
     ncu --launch-skip 2 --launch-count 3 \
         --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy --section LaunchStats \
         --section ComputeWorkloadAnalysis --section SchedulerStats --section WarpStateStats \

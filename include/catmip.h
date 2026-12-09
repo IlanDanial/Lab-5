@@ -37,51 +37,27 @@ HD void cat_dirichlet(uint64_t seed, int a, int stage, int s, int slot0, int E, 
   for (int e = 0; e < E; e++) x[e] /= sum;
 }
 
-// Mineral tables; fast = 1 uses the per-band terms of cat_fast_terms
+// Mineral tables
 template <typename T>
 struct CatTab {
-  const T *n, *k, *rho, *lambda;      // [L*E], [L*E], [E], [L]
-  const T *se, *si, *c, *a, *invrho;  // [L*E] x4, [E]
-  int E, L, lref, fast;               // lref < 0: no normalization
+  const T *n, *k, *rho, *lambda;  // [L*E], [L*E], [E], [L]
+  int E, L, lref;                 // lref < 0: no normalization
 };
 
-// se, si as in nkDtowi.m; c = (1 - se)(1 - si); a = alpha * path factor, so theta = exp(-a * D)
 template <typename T>
-HD void cat_fast_terms(T n, T k, T lambda_um, T* se, T* si, T* c, T* a) {
-  *se = ((n - 1) * (n - 1) + k * k) / ((n + 1) * (n + 1) + k * k) + (T)0.05;
-  *si = (T)1.014 - (T)4 / (n * (n + 1) * (n + 1));
-  *c = (1 - *se) * (1 - *si);
-  T n2m1 = n * n - 1;
-  *a = (T)(4.0 * 3.14159265358979323846) * k / lambda_um * (T)(2.0 / 3.0) * (n * n - n2m1 * std::sqrt(n2m1) / n);
-}
-
-template <typename T>
-HD T cat_model_band(const CatTab<T>& tb, int l, const T* grain, const T* abund, const T* f) {
+HD T cat_model_band(const CatTab<T>& tb, int l, const T* grain, const T* abund) {
   const int E = tb.E;
-  if (!tb.fast) return mixture_reflectance<T>(E, tb.n + (size_t)l * E, tb.k + (size_t)l * E, tb.rho, abund, grain, tb.lambda[l]);
-  T w = 0;
-  for (int e = 0; e < E; e++) {
-    size_t i = (size_t)l * E + e;
-    T th = std::exp(-tb.a[i] * grain[e]);
-    w += f[e] * (tb.se[i] + tb.c[i] * th / (1 - tb.si[i] * th));
-  }
-  return hapke_reflectance(w);
+  return mixture_reflectance<T>(E, tb.n + (size_t)l * E, tb.k + (size_t)l * E, tb.rho, abund, grain, tb.lambda[l]);
 }
 
 // likelihood.m: -0.5 * sum(res^2) / Cov over the first nb bands
 template <typename T>
 HD T cat_loglik(const CatTab<T>& tb, const T* obs, const T* grain, const T* abund, int nb) {
-  T f[MAX_E] = {};
-  if (tb.fast) {  // relative cross-sections, wtperctof.m
-    T sum = 0;
-    for (int e = 0; e < tb.E; e++) { f[e] = abund[e] * tb.invrho[e] / grain[e]; sum += f[e]; }
-    for (int e = 0; e < tb.E; e++) f[e] /= sum;
-  }
   T ref = 1;
-  if (tb.lref >= 0) ref = cat_model_band(tb, tb.lref, grain, abund, f);
+  if (tb.lref >= 0) ref = cat_model_band(tb, tb.lref, grain, abund);
   T s = 0;
   for (int l = 0; l < nb; l++) {
-    T d = obs[l] - cat_model_band(tb, l, grain, abund, f) / ref;
+    T d = obs[l] - cat_model_band(tb, l, grain, abund) / ref;
     s += d * d;
   }
   return (T)(-0.5 / CAT_VAR) * s;

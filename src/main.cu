@@ -1,7 +1,7 @@
 // Asteroid mineral fitting on the GPU
 // Usage: ./asteroid A K L E SEED [--method catmip|brute] [--reps N] [--skip-ref] [--bug] [--out file.csv]
 //          [--input dir] [--info] [--copy-test]
-//   catmip (default, K unused): [--cversion 0-3, default all] [--nm 2000] [--nsteps 10]
+//   catmip (default, K unused): [--cversion V, default all] [--nm 2000] [--nsteps 10]
 //   brute: [--version 0-3, default 3]
 #include <algorithm>
 #include <chrono>
@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
   Problem pb;
   if (!load_problem(input, p, pb)) return 2;
   if (method == "catmip") {
-    if (cversion > 3 || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "need cversion <= 3, nm >= 2, nsteps >= 2\n"); return 2; }
+    if (cversion > 0 || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "bad --cversion, --nm or --nsteps (2 <= nsteps <= 16)\n"); return 2; }
     return catmip_main(pb, p, copts, cversion, reps, skip_ref, bug, out_csv);
   }
   if (method != "brute") { fprintf(stderr, "unknown method %s\n", method.c_str()); return 2; }

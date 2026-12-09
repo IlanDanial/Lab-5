@@ -1,5 +1,5 @@
 // CATMIP on the GPU: one kernel per stage runs every chain, stage bookkeeping stays on the host
-// cversion: 0 double, 1 single, 2 precomputed per-band terms, 3 tables in shared memory
+// Version 0: one thread per sample runs its whole chain, double precision
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -10,9 +10,9 @@
 #include "catmip_host.h"
 #include "gpu_util.h"
 
-constexpr int SH_FLOATS = 12000;      // 48 KB of shared memory for the tables of version 3
-constexpr double MODEL_TOL_F = 1e-3;  // relative L2 error of the kernel's log likelihoods, single precision
-constexpr double MODEL_TOL_D = 1e-9;  // same, double precision
+constexpr double MODEL_TOL = 1e-9;   // relative L2 error of the kernel's log likelihoods
+constexpr double ABUND_TOL = 0.06;   // mean abundance vs the reference, absolute-reflectance input only
+constexpr int NVERSIONS = 1;
 constexpr double REPLAY_TOL = 0.01;   // share of samples allowed to differ after one replayed stage
 
 template <typename T>
@@ -39,23 +39,7 @@ __global__ void cat_llk_kernel(CatTab<T> tb, const T* obs, const T* grain, const
 
 template <typename T>
 __global__ void cat_stage_kernel(CatTab<T> tb, const T* obs, T* grain, T* abund, T* llk, unsigned char* acc, const T* beta,
-                                 const T* chol, const int* active, int A, int nm, int nsteps, int stage, u64 seed, int nb,
-                                 int use_shared) {
-#ifdef CPU_EMU
-  static T sh[SH_FLOATS * 4 / sizeof(T)];
-#else
-  __shared__ T sh[SH_FLOATS * 4 / sizeof(T)];
-#endif
-  if (use_shared) {  // tables are 4 arrays of L*E back to back: se, si, c, a
-    const int count = 4 * tb.L * tb.E;
-#ifdef CPU_EMU
-    for (int i = 0; i < count; i++) sh[i] = tb.se[i];
-#else
-    for (int i = threadIdx.x; i < count; i += blockDim.x) sh[i] = tb.se[i];
-    __syncthreads();
-#endif
-    tb.se = sh; tb.si = sh + tb.L * tb.E; tb.c = sh + 2 * tb.L * tb.E; tb.a = sh + 3 * tb.L * tb.E;
-  }
+                                 const T* chol, const int* active, int A, int nm, int nsteps, int stage, u64 seed, int nb) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (size_t)A * nm) return;
   int a = (int)(idx / nm), s = (int)(idx % nm);
@@ -95,27 +79,14 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   const int A = p.A, L = p.L, E = p.E, nm = o.nm;
   const int nb = bug ? L - std::max(1, L / 8) : L;  // --bug: the kernels ignore the last eighth of the bands
   const size_t ns = (size_t)A * nm;
-  const int use_shared = (cv == 3 && 4 * (size_t)L * E <= SH_FLOATS * 4 / sizeof(T)) ? 1 : 0;
 
   std::vector<T> hn(pb.n.begin(), pb.n.end()), hk(pb.k.begin(), pb.k.end()), hrho(pb.rho.begin(), pb.rho.end()),
       hl(pb.lambda.begin(), pb.lambda.end()), hobs(pb.obs.begin(), pb.obs.end());
-  std::vector<T> hfast((size_t)4 * L * E), hinv(E);
-  for (int l = 0; l < L; l++)
-    for (int e = 0; e < E; e++) {
-      size_t i = (size_t)l * E + e, LE = (size_t)L * E;
-      cat_fast_terms<T>(hn[i], hk[i], hl[l], &hfast[i], &hfast[LE + i], &hfast[2 * LE + i], &hfast[3 * LE + i]);
-    }
-  for (int e = 0; e < E; e++) hinv[e] = 1 / hrho[e];
 
   T *dn = dev_upload(hn), *dk = dev_upload(hk), *drho = dev_upload(hrho), *dl = dev_upload(hl), *dobs = dev_upload(hobs);
-  T *dfast = dev_upload(hfast), *dinv = dev_upload(hinv);
-  const size_t LE = (size_t)L * E;
-  CatTab<T> tb = {dn, dk, drho, dl, dfast, dfast + LE, dfast + 2 * LE, dfast + 3 * LE, dinv, E, L, pb.normalize ? pb.lref : -1,
-                  cv >= 2 ? 1 : 0};
+  CatTab<T> tb = {dn, dk, drho, dl, E, L, pb.normalize ? pb.lref : -1};
   CatTab<T> htb = tb;  // same tables on the host, for the replay check
   htb.n = hn.data(); htb.k = hk.data(); htb.rho = hrho.data(); htb.lambda = hl.data();
-  htb.se = hfast.data(); htb.si = hfast.data() + LE; htb.c = hfast.data() + 2 * LE; htb.a = hfast.data() + 3 * LE;
-  htb.invrho = hinv.data();
 
   T *dgrain = dev_alloc<T>(ns * E), *dabund = dev_alloc<T>(ns * E), *dllk = dev_alloc<T>(ns), *dbeta = dev_alloc<T>(A),
     *dchol = dev_alloc<T>(3 * (size_t)A);
@@ -175,7 +146,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
 
     CUDA_CHECK(cudaEventRecord(e0));
     LAUNCH(cat_stage_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, dacc, dbeta, dchol, dactive, A, nm, o.nsteps,
-           stage, p.seed, nb, use_shared);
+           stage, p.seed, nb);
     CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
     CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
     kms += ms;
@@ -234,15 +205,14 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   }
 
   CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
-  cudaFree(dn); cudaFree(dk); cudaFree(drho); cudaFree(dl); cudaFree(dobs); cudaFree(dfast); cudaFree(dinv);
+  cudaFree(dn); cudaFree(dk); cudaFree(drho); cudaFree(dl); cudaFree(dobs);
   cudaFree(dgrain); cudaFree(dabund); cudaFree(dllk); cudaFree(dbeta); cudaFree(dchol); cudaFree(dacc); cudaFree(dactive);
 }
 
 static void run_one(int cv, const Problem& pb, const Params& p, const CatOpts& o, bool bug, std::vector<CatResult>& out,
                     double* kernel_ms, double* evals, const std::vector<double>* rg, const std::vector<double>* ra,
                     const std::vector<double>* rl, CatCheck* check) {
-  if (cv == 0) gpu_catmip<double>(cv, pb, p, o, bug, out, kernel_ms, evals, rg, ra, rl, check);
-  else gpu_catmip<float>(cv, pb, p, o, bug, out, kernel_ms, evals, rg, ra, rl, check);
+  gpu_catmip<double>(cv, pb, p, o, bug, out, kernel_ms, evals, rg, ra, rl, check);
 }
 
 static double median(std::vector<double> v) {
@@ -269,7 +239,7 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
   }
 
   int rc = 0;
-  for (int cv = (cversion < 0 ? 0 : cversion); cv <= (cversion < 0 ? 3 : cversion); cv++) {
+  for (int cv = (cversion < 0 ? 0 : cversion); cv <= (cversion < 0 ? NVERSIONS - 1 : cversion); cv++) {
     CatCheck check;
     std::vector<double> kms, ems;
     double ev = 0.0;
@@ -296,8 +266,9 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
         lsum += gpu[a].mean_llk; lref += ref[a].mean_llk;
         for (int e = 0; e < p.E; e++) dmax = std::max(dmax, std::fabs(gpu[a].mean_abund[e] - ref[a].mean_abund[e]));
       }
-      const double tol = (cv == 0) ? MODEL_TOL_D : MODEL_TOL_F;
-      const bool pass = check.model_rel <= tol && check.replay_bad <= REPLAY_TOL;
+      const double tol = MODEL_TOL;
+      // statistical check only where the answer is known (the paper's example)
+      const bool pass = check.model_rel <= tol && check.replay_bad <= REPLAY_TOL && (pb.normalize || dmax <= ABUND_TOL);
       printf("VERIFY method=catmip cversion=%d model_rel_l2=%.3e tol=%.0e replay_diff_share=%.4f tol=%.2f %s\n", cv,
              check.model_rel, tol, check.replay_bad, REPLAY_TOL, pass ? "PASS" : "FAIL");
       printf("POSTERIOR method=catmip cversion=%d max_abund_mean_diff=%.3e mean_llk_rel_diff=%.3e same_stage_count=%d/%d\n", cv,
