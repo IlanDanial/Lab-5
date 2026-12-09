@@ -122,7 +122,7 @@ section "Nsight Compute"
 NCU_STATUS="ncu not found on PATH"
 if command -v ncu > /dev/null; then
   NCU_STATUS="see ncu_v*.txt"
-  for v in 0; do
+  for v in 0 1; do
     ncu --launch-skip 2 --launch-count 3 \
         --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy --section LaunchStats \
         --section ComputeWorkloadAnalysis --section SchedulerStats --section WarpStateStats \

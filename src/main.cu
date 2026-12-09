@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
   Problem pb;
   if (!load_problem(input, p, pb)) return 2;
   if (method == "catmip") {
-    if (cversion > 0 || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "bad --cversion, --nm or --nsteps (2 <= nsteps <= 16)\n"); return 2; }
+    if (cversion >= CAT_NVERSIONS || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "bad --cversion, --nm or --nsteps (2 <= nsteps <= 16)\n"); return 2; }
     return catmip_main(pb, p, copts, cversion, reps, skip_ref, bug, out_csv);
   }
   if (method != "brute") { fprintf(stderr, "unknown method %s\n", method.c_str()); return 2; }

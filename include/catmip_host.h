@@ -3,6 +3,8 @@
 #include <vector>
 #include "problem.h"
 
+constexpr int CAT_NVERSIONS = 2;  // GPU versions selectable with --cversion
+
 struct CatOpts {
   int nm = 2000;    // samples per asteroid (Nm in load_data.m)
   int nsteps = 10;  // Nsteps

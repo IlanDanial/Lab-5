@@ -71,26 +71,33 @@ HD void cat_init_sample(uint64_t seed, int a, int s, int E, T* grain, T* abund) 
   cat_dirichlet<T>(seed, a, 0, s, SLOT_INIT_ABUND, E, abund);
 }
 
-// catmip_metro_sample_dirichlet.m; chol = l11, l21, l22 of the 2x2 block, returns the accept count
+// Proposal of step t; chol = l11, l21, l22 of the 2x2 block; false if outside the prior
+template <typename T>
+HD bool cat_propose(uint64_t seed, int a, int stage, int s, int t, int E, const T* chol, const T* grain, T* yg, T* ya) {
+  const int slot = SLOT_STEP + 64 * t;
+  bool inside = true;
+  T g0 = 0;
+  for (int e = 0; e < E; e++) {
+    T g = cat_normal<T>(seed, a, stage, s, slot + 2 * e);
+    T z = (e == 0) ? chol[0] * g : (e == 1) ? chol[1] * g0 + chol[2] * g : g;
+    if (e == 0) g0 = g;
+    yg[e] = grain[e] + z;
+    if (yg[e] < (T)CAT_GLO || yg[e] > (T)CAT_GHI) inside = false;
+  }
+  cat_dirichlet<T>(seed, a, stage, s, slot + 32, E, ya);
+  return inside;
+}
+
+// catmip_metro_sample_dirichlet.m; returns the accept count
 template <typename T>
 HD int cat_chain(uint64_t seed, int a, int stage, int s, int nsteps, const CatTab<T>& tb, const T* obs, T beta,
                  const T* chol, T* grain, T* abund, T* llk, int nb) {
   const int E = tb.E;
   int acc = 0, evals = 0;
   for (int t = 0; t < nsteps - 1; t++) {
-    const int slot = SLOT_STEP + 64 * t;
     T yg[MAX_E], ya[MAX_E];
-    bool inside = true;
-    T g0 = 0;
-    for (int e = 0; e < E; e++) {
-      T g = cat_normal<T>(seed, a, stage, s, slot + 2 * e);
-      T z = (e == 0) ? chol[0] * g : (e == 1) ? chol[1] * g0 + chol[2] * g : g;
-      if (e == 0) g0 = g;
-      yg[e] = grain[e] + z;
-      if (yg[e] < (T)CAT_GLO || yg[e] > (T)CAT_GHI) inside = false;
-    }
-    cat_dirichlet<T>(seed, a, stage, s, slot + 32, E, ya);
-    T u = cat_uniform<T>(seed, a, stage, s, slot + 48);
+    bool inside = cat_propose<T>(seed, a, stage, s, t, E, chol, grain, yg, ya);
+    T u = cat_uniform<T>(seed, a, stage, s, SLOT_STEP + 64 * t + 48);
     if (!inside) continue;  // outside the prior
     evals++;
     T ly = cat_loglik(tb, obs, yg, ya, nb);
