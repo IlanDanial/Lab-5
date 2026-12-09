@@ -8,24 +8,27 @@
 #SBATCH --mem=16gb
 #SBATCH --partition=hpg-turin
 #SBATCH --gres=gpu:l4:1
-#SBATCH --time=00:45:00
+#SBATCH --time=01:00:00
 #SBATCH --account=eel4930
 #SBATCH --qos=eel4930
 
-# Lab 5: build, correctness, sanitizer, bug check, timing of every version, tuning builds, ncu.
+# Lab 5: build, correctness, sanitizer, bug check, paper example, timing of every version, ncu.
 # Usage (from lab5/): sbatch run.slurm [label]   env: REPS=10
 # Output: logs/<label>_<jobid>/
 
 LABEL=${1:-run}
 LABEL=${LABEL//[^A-Za-z0-9_.-]/_}
 REPS=${REPS:-10}
-BENCH=${BENCH:-"591 8192 401 5 1"}      # timing size, CPU reference included
-BIG=${BIG:-"591 262144 401 5 1"}        # larger size, GPU only
-RAGGED=${RAGGED:-"13 1001 97 4 2"}      # sizes that are not multiples of any block or tile
+NM=${NM:-2000}                          # samples per asteroid, as in the paper
+BENCH=${BENCH:-"32 1 401 5 1"}          # timing size, CPU reference included
+ALL=${ALL:-"591 1 401 5 1"}             # every asteroid, GPU only
+RAGGED=${RAGGED:-"2 1 50 4 2"}          # for the sanitizer
+CHECK_NM=${CHECK_NM:-500}
+NCU_SIZE=${NCU_SIZE:-"8 1 401 5 1"}
 
 cd "${SLURM_SUBMIT_DIR:-.}" || exit 1
-if [[ ! -f Makefile || ! -f src/main.cu || ! -f input/meta.txt ]]; then
-  echo "ERROR: submit from lab5 (need Makefile, src/main.cu, input/)" >&2
+if [[ ! -f Makefile || ! -f src/catmip.cu || ! -f input/meta.txt ]]; then
+  echo "ERROR: submit from lab5 (need Makefile, src/catmip.cu, input/)" >&2
   exit 1
 fi
 
@@ -44,7 +47,6 @@ run() {
   echo >> "$log"
   return "$rc"
 }
-field() { sed -nE "s/.*$1=([^ ]+).*/\1/p" | tail -1; }   # field <name>: value of name=... on stdin
 
 module purge
 module load cuda/13.2.1 gcc/14.2.0
@@ -64,105 +66,90 @@ section "Environment"
 section "Build"
 make clean > /dev/null
 if ! run "$LOGDIR/build.log" make; then echo "BUILD FAILED, see $LOGDIR/build.log"; exit 1; fi
-run "$LOGDIR/build.log" make OUT=asteroid_r8x8 EXTRA="-DRA=8 -DRC=8" || FAILS=$((FAILS + 1))
-run "$LOGDIR/build.log" make OUT=asteroid_r2x8 EXTRA="-DRA=2 -DRC=8" || FAILS=$((FAILS + 1))
 run "$LOGDIR/build.log" make OUT=asteroid_fastmath EXTRA="-use_fast_math" || FAILS=$((FAILS + 1))
-./asteroid 1 1 2 1 1 --info --reps 1 | grep '^INFO' | tee -a "$LOGDIR/env.txt"
+./asteroid --info --copy-test | tee "$LOGDIR/device.txt"
 cuobjdump -res-usage asteroid 2> /dev/null | grep -A1 'Function' | grep -v '^--' > "$LOGDIR/resources.txt"
 
-section "Copy ceiling"
-run "$LOGDIR/copy.log" ./asteroid --copy-test
-
 PASSED=0; TOTAL=0
-check_case() {   # check_case <binary> <args...>
+check_case() {   # check_case <binary> <args...>: every VERIFY line in the output must say PASS
   TOTAL=$((TOTAL + 1))
   if run "$LOGDIR/correctness.log" "$@" --reps 1; then PASSED=$((PASSED + 1)); else
     FAILS=$((FAILS + 1)); echo ">>> FAIL: $*" | tee -a "$LOGDIR/correctness.log"
   fi
 }
-section "Correctness: 4 sizes x 2 seeds x 4 versions"
-for size in "7 300 401 5" "13 1001 97 4" "64 4099 401 5" "591 2000 200 6"; do
-  for seed in 1 2; do
-    for v in 0 1 2 3; do check_case ./asteroid $size $seed --version $v; done
-  done
+section "Correctness: 3 sizes x 2 seeds, all 4 versions each"
+for size in "3 1 97 3" "2 1 50 4" "5 1 401 5"; do
+  for seed in 1 2; do check_case ./asteroid $size $seed --nm "$CHECK_NM"; done
 done
-section "Correctness: tuning builds"
-for b in asteroid_r8x8 asteroid_r2x8 asteroid_fastmath; do
-  check_case ./$b 13 1001 97 4 2 --version 3
-  check_case ./$b 64 4099 401 5 1 --version 3
-done
-check_case ./asteroid_fastmath 64 4099 401 5 1 --version 0
+section "Correctness: fast-math build"
+check_case ./asteroid_fastmath 3 1 97 3 1 --nm "$CHECK_NM"
+section "Correctness: brute-force search (not used in the report)"
+for v in 0 1 2 3; do check_case ./asteroid 13 1001 97 4 2 --method brute --version $v; done
 
 section "Compute Sanitizer (ragged size $RAGGED)"
-SAN=""
-for v in 0 1 2 3; do
-  if run "$LOGDIR/sanitizer.log" compute-sanitizer --tool memcheck --error-exitcode 1 ./asteroid $RAGGED --version $v --reps 1; then
-    SAN="$SAN v$v=PASS"
-  else
-    SAN="$SAN v$v=FAIL"; FAILS=$((FAILS + 1))
-  fi
-done
+if run "$LOGDIR/sanitizer.log" compute-sanitizer --tool memcheck --error-exitcode 1 ./asteroid $RAGGED --nm 64 --reps 1; then
+  SAN="PASS (all 4 versions)"
+else
+  SAN="FAIL"; FAILS=$((FAILS + 1))
+fi
 
 section "Injected bug: the check must fail"
-if run "$LOGDIR/bug.log" ./asteroid $RAGGED --version 3 --reps 1 --bug; then
+if run "$LOGDIR/bug.log" ./asteroid 3 1 97 3 1 --nm "$CHECK_NM" --reps 1 --bug; then
   BUG="NOT CAUGHT"; FAILS=$((FAILS + 1))
 else
   BUG="caught (check failed as expected)"
 fi
 
-section "Timing: $BENCH, $REPS repeats after 1 warm-up, CPU reference included"
-for v in 0 1 2 3; do
-  run "$LOGDIR/timing.log" ./asteroid $BENCH --version $v --reps "$REPS" || FAILS=$((FAILS + 1))
+section "Paper example: one third each olivine, enstatite, anorthite"
+run "$LOGDIR/paper_example.log" ./asteroid 1 1 171 3 1 --input input_lapotre --nm "$NM" --reps "$REPS" \
+  --out "$LOGDIR/paper_example.csv" || FAILS=$((FAILS + 1))
+for seed in 2 3; do
+  run "$LOGDIR/paper_example.log" ./asteroid 1 1 171 3 $seed --input input_lapotre --nm "$NM" --reps 1 --cversion 2 \
+    --out "$LOGDIR/paper_example_seed$seed.csv" || FAILS=$((FAILS + 1))
 done
-section "Timing: tuning builds at $BENCH (GPU only)"
-for b in asteroid_r8x8 asteroid_r2x8 asteroid_fastmath; do
-  run "$LOGDIR/timing_tuning.log" ./$b $BENCH --version 3 --reps "$REPS" --skip-ref || FAILS=$((FAILS + 1))
-done
-run "$LOGDIR/timing_tuning.log" ./asteroid_fastmath $BENCH --version 0 --reps "$REPS" --skip-ref || FAILS=$((FAILS + 1))
 
-section "Timing: $BIG (GPU only, versions 1 to 3)"
-for v in 1 2 3; do
-  run "$LOGDIR/timing_big.log" ./asteroid $BIG --version $v --reps "$REPS" --skip-ref || FAILS=$((FAILS + 1))
-done
-run "$LOGDIR/timing_big.log" ./asteroid $BIG --version 3 --reps 1 --skip-ref --out "$LOGDIR/best_fits.csv" || FAILS=$((FAILS + 1))
+section "Timing: $BENCH, nm $NM, $REPS repeats after 1 warm-up, CPU reference included"
+run "$LOGDIR/timing.log" ./asteroid $BENCH --nm "$NM" --reps "$REPS" || FAILS=$((FAILS + 1))
+section "Timing: fast-math build, same size (GPU only)"
+run "$LOGDIR/timing_fastmath.log" ./asteroid_fastmath $BENCH --nm "$NM" --reps "$REPS" --skip-ref || FAILS=$((FAILS + 1))
 
-# After timing: ncu replays the kernels
+section "All asteroids: $ALL (GPU only, version 2)"
+run "$LOGDIR/timing_all.log" ./asteroid $ALL --nm "$NM" --reps 1 --skip-ref --cversion 2 --out "$LOGDIR/asteroid_fits.csv" \
+  || FAILS=$((FAILS + 1))
+
+# After timing: ncu replays the kernels. 3 stage launches per version are enough.
 section "Nsight Compute"
 NCU_STATUS="ncu not found on PATH"
 if command -v ncu > /dev/null; then
   NCU_STATUS="see ncu_v*.txt"
   for v in 0 1 2 3; do
-    ncu --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy --section LaunchStats \
+    ncu --launch-skip 2 --launch-count 3 \
+        --section SpeedOfLight --section MemoryWorkloadAnalysis --section Occupancy --section LaunchStats \
         --section ComputeWorkloadAnalysis --section SchedulerStats --section WarpStateStats \
-        ./asteroid $BENCH --version $v --reps 1 --skip-ref > "$LOGDIR/ncu_v$v.txt" 2>&1
+        ./asteroid $NCU_SIZE --nm 500 --reps 1 --skip-ref --cversion $v > "$LOGDIR/ncu_v$v.txt" 2>&1
     grep -q "ERR_NVGPUCTRPERM" "$LOGDIR/ncu_v$v.txt" && NCU_STATUS="BLOCKED: no permission to read GPU performance counters"
-    grep -E '^  [a-z_]+\(|Duration|Memory Throughput|Compute \(SM\) Throughput|Achieved Occupancy|Theoretical Occupancy|Registers Per Thread|L1/TEX Hit|L2 Hit|DRAM Throughput' \
+    grep -E 'cat_[a-z_]+|Duration|Memory Throughput|Compute \(SM\) Throughput|Achieved Occupancy|Theoretical Occupancy|Registers Per Thread|L1/TEX Hit|L2 Hit|DRAM Throughput|Issue Slot' \
       "$LOGDIR/ncu_v$v.txt" | sed "s/^/v$v: /" >> "$LOGDIR/ncu_summary.txt"
   done
   cat "$LOGDIR/ncu_summary.txt" 2> /dev/null
 fi
 
 section "Summary"
-med() { grep "^TIMING version=$2 " "$1" | field kernel_median_ms; }
-CPU_MS=$(grep '^E2E version=0' "$LOGDIR/timing.log" | field cpu_ref_ms)
-BASE=$(med "$LOGDIR/timing.log" 0)
 {
   echo "Label:        $LABEL"
   echo "GPU:          $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) on $(hostname)"
-  echo "Correctness:  $PASSED/$TOTAL cases pass"
-  echo "Sanitizer:   $SAN"
+  echo "Correctness:  $PASSED/$TOTAL runs pass"
+  echo "Sanitizer:    $SAN"
   echo "Bug check:    $BUG"
-  echo "Copy ceiling: $(grep '^COPY' "$LOGDIR/copy.log" | field read_plus_write_gb_per_s) GB/s (read + write)"
-  echo "Timing at $BENCH, median of $REPS kernel times (ms), CPU reference $CPU_MS ms:"
-  for v in 0 1 2 3; do
-    M=$(med "$LOGDIR/timing.log" $v)
-    E=$(grep "^E2E version=$v" "$LOGDIR/timing.log" | field gpu_end_to_end_ms)
-    echo "  version $v: kernel $M  speedup over v0 $(awk -v b="$BASE" -v m="$M" 'BEGIN { if (m > 0) printf "%.2fx", b / m; else print "n/a" }')  end to end $E  vs CPU $(awk -v c="$CPU_MS" -v e="$E" 'BEGIN { if (e > 0) printf "%.1fx", c / e; else print "n/a" }')"
-  done
-  echo "Tuning builds at the same size (version 3 unless noted):"
-  grep -E '^\$|^TIMING' "$LOGDIR/timing_tuning.log" | paste - - | sed -E 's/^\$ \.\/([a-z0-9_]+) .*--version ([0-9]).*kernel_median_ms=([0-9.]+).*/  \1 v\2: kernel \3/'
-  echo "Timing at $BIG (GPU only):"
-  for v in 1 2 3; do echo "  version $v: kernel $(med "$LOGDIR/timing_big.log" $v)"; done
+  grep '^COPY' "$LOGDIR/device.txt"
+  echo "Paper example (true mixture 1/3 each):"
+  cat "$LOGDIR/paper_example.csv" 2> /dev/null | cut -d, -f1-13
+  echo "Timing at $BENCH, nm $NM:"
+  grep -E '^(REFERENCE|TIMING|VERIFY|E2E)' "$LOGDIR/timing.log" | sed 's/^/  /'
+  echo "Fast-math build, same size:"
+  grep -E '^(TIMING|E2E)' "$LOGDIR/timing_fastmath.log" | sed 's/^/  /'
+  echo "All asteroids, $ALL:"
+  grep -E '^(TIMING|E2E)' "$LOGDIR/timing_all.log" | sed 's/^/  /'
   echo "ncu:          $NCU_STATUS"
   echo "Logs:         $LOGDIR/"
   if (( FAILS > 0 )); then echo "STATUS:       $FAILS FAILURE(S), check the logs above"; else echo "STATUS:       all checks passed"; fi
