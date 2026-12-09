@@ -1,0 +1,8 @@
+591 401 6
+0.450000 0.005000
+olivine 3.32
+enstatite 3.20
+iron 7.87
+troilite 4.61
+carbon 1.80
+fe_pyroxene 3.50

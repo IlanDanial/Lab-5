@@ -26,4 +26,5 @@ Thumbs.db
 __pycache__/
 
 # Binaries
-/ref
+/asteroid
+/asteroid_*

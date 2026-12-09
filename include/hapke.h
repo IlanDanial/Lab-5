@@ -1,4 +1,4 @@
-// Hapke mixing model. Templated on the float type so the CPU reference (double)
+// Hapke mixing model, the form used by Lapotre et al. 2017. Templated on the float type so the CPU reference (double)
 // and the GPU kernels (float) share one definition.
 #pragma once
 #include <cmath>
@@ -14,6 +14,8 @@
 // RELAB geometry: incidence 30 deg, emission 0 deg
 #define MU0 0.8660254037844386
 #define MU 1.0
+#define LN_MU0 0.7676517525907618   // ln((1 + MU0) / MU0)
+#define LN_MU 0.6931471805599453    // ln 2
 #define GRAIN_MIN_UM 10.0     // grain size prior, log-uniform 10 to 1000 um
 #define GRAIN_DECADES 2.0
 
@@ -44,14 +46,19 @@ HD T hapke_ssa(T n, T k, T d_um, T lambda_um) {
   return se + (1 - se) * (1 - si) * theta / (1 - si * theta);
 }
 
+// Chandrasekhar H function, Hapke 2002 approximation. lnx = ln((1 + x) / x).
 template <typename T>
-HD T chandrasekhar_h(T x, T gamma) { return (1 + 2 * x) / (1 + 2 * x * gamma); }
+HD T chandrasekhar_h(T w, T r0, T x, T lnx) {
+  return 1 / (1 - w * x * (r0 + (1 - 2 * r0 * x) * (T)0.5 * lnx));
+}
 
-// Reflectance factor of a surface with single-scattering albedo w (isotropic, no opposition surge)
+// Reflectance of a surface with single-scattering albedo w (isotropic grains, no opposition surge),
+// as in Lapotre et al. 2017 eq. 1 and 2
 template <typename T>
 HD T hapke_reflectance(T w) {
   T gamma = std::sqrt(1 - w);
-  return w / (T)(4.0 * (MU0 + MU)) * chandrasekhar_h((T)MU0, gamma) * chandrasekhar_h((T)MU, gamma);
+  T r0 = (1 - gamma) / (1 + gamma);
+  return w / (T)(4.0 * (MU0 + MU)) * chandrasekhar_h(w, r0, (T)MU0, (T)LN_MU0) * chandrasekhar_h(w, r0, (T)MU, (T)LN_MU);
 }
 
 // Candidate c: abundances (mass fractions, sum to 1) and grain sizes, from the seed alone
