@@ -1,0 +1,6 @@
+1 171 3
+0.800000 0.010000
+olivine 3.32
+enstatite 3.20
+anorthite 2.73
+absolute

@@ -70,3 +70,29 @@ with open(os.path.join(OUT, "asteroids.csv"), "w", newline="\n") as f:
 print(f"asteroids {spectra.shape[0]}, wavelengths {spectra.shape[1]} ({grid[0]:.2f} to {grid[-1]:.2f} um)")
 for m in minerals:
     print(f"  {m[0]:<12} rho {m[1]:.2f}  n {m[2].min():.3f}..{m[2].max():.3f}  k {m[3].min():.2e}..{m[3].max():.2e}")
+
+
+# The example that ships with the Lapotre et al. 2017 code: lab mixture of one third each
+# olivine, enstatite, anorthite, absolute reflectance, fitted over 0.8 to 2.5 um.
+LAP = os.path.join(D, "browser", "lapotre2017_matlab_mcmc", "MCMC_unmixing_routines")
+if os.path.isdir(LAP):
+    out2 = os.path.join(ROOT, "input_lapotre")
+    os.makedirs(out2, exist_ok=True)
+    spec = np.loadtxt(os.path.join(LAP, "O33E33A33.txt"))          # wavelength in m, reflectance
+    wl = spec[:, 0] * 1e6
+    keep = (wl >= 0.8 - 1e-9) & (wl <= 2.5 + 1e-9)                  # min_lam, max_lam in load_data.m
+    g = wl[keep]
+    nk2 = []
+    for name in ("olivine", "enstatite", "anorthite"):
+        t = np.loadtxt(os.path.join(LAP, name + ".txt"))            # m, n, k
+        nk2.append(np.stack([np.interp(g, t[:, 0] * 1e6, t[:, 1]), np.interp(g, t[:, 0] * 1e6, t[:, 2])]))
+    spec[keep, 1].astype(np.float32)[None, :].tofile(os.path.join(out2, "spectra.f32"))
+    np.stack(nk2).astype(np.float32).tofile(os.path.join(out2, "minerals.f32"))
+    with open(os.path.join(out2, "meta.txt"), "w", newline="\n") as f:
+        f.write(f"1 {len(g)} 3\n{g[0]:.6f} {g[1] - g[0]:.6f}\n")
+        for name, rho in (("olivine", 3.32), ("enstatite", 3.20), ("anorthite", 2.73)):   # rho in load_data.m
+            f.write(f"{name} {rho:.2f}\n")
+        f.write("absolute\n")
+    with open(os.path.join(out2, "asteroids.csv"), "w", newline="\n") as f:
+        f.write("number,class\nO33E33A33,lab\n")
+    print(f"paper example: 1 spectrum, {len(g)} wavelengths ({g[0]:.2f} to {g[-1]:.2f} um) -> input_lapotre/")

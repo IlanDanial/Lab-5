@@ -1,4 +1,4 @@
-// Problem sizes and seed, read at runtime.
+// Problem sizes and seed, read at runtime
 #pragma once
 #include <cstdint>
 

@@ -20,7 +20,9 @@ bool load_problem(const std::string& dir, const Params& p, Problem& pb) {
   int At, Lt, Et; double l0, dl;
   if (!(meta >> At >> Lt >> Et >> l0 >> dl)) { fprintf(stderr, "cannot read %s/meta.txt\n", dir.c_str()); return false; }
   std::vector<std::string> names(Et); std::vector<double> rho(Et);
-  for (int e = 0; e < Et; ++e) meta >> names[e] >> rho[e];
+  for (int e = 0; e < Et; e++) meta >> names[e] >> rho[e];
+  std::string flag;
+  pb.normalize = !(meta >> flag && flag == "absolute");
   if (p.A < 1 || p.A > At || p.L < 2 || p.L > Lt || p.E < 1 || p.E > Et || p.K < 1) {
     fprintf(stderr, "sizes out of range: need 1 <= A <= %d, 2 <= L <= %d, 1 <= E <= %d, K >= 1\n", At, Lt, Et);
     return false;
@@ -32,10 +34,10 @@ bool load_problem(const std::string& dir, const Params& p, Problem& pb) {
   const int A = p.A, L = p.L, E = p.E;
   // L evenly spaced samples of the input grid, ends included
   std::vector<int> pick(L);
-  for (int l = 0; l < L; ++l) pick[l] = (int)std::llround((double)l * (Lt - 1) / (L - 1));
+  for (int l = 0; l < L; l++) pick[l] = (int)std::llround((double)l * (Lt - 1) / (L - 1));
   pb.lambda.resize(L);
   double best = 1e9;
-  for (int l = 0; l < L; ++l) {
+  for (int l = 0; l < L; l++) {
     pb.lambda[l] = l0 + dl * pick[l];
     double d = std::fabs(pb.lambda[l] - 0.55);
     if (d < best) { best = d; pb.lref = l; }
@@ -43,21 +45,21 @@ bool load_problem(const std::string& dir, const Params& p, Problem& pb) {
   pb.n.resize((size_t)L * E); pb.k.resize((size_t)L * E);
   pb.rho.assign(rho.begin(), rho.begin() + E);
   pb.mineral.assign(names.begin(), names.begin() + E);
-  for (int e = 0; e < E; ++e)
-    for (int l = 0; l < L; ++l) {
+  for (int e = 0; e < E; e++)
+    for (int l = 0; l < L; l++) {
       pb.n[(size_t)l * E + e] = nk[((size_t)e * 2 + 0) * Lt + pick[l]];
       pb.k[(size_t)l * E + e] = nk[((size_t)e * 2 + 1) * Lt + pick[l]];
     }
   pb.obs.resize((size_t)A * L);
-  for (int a = 0; a < A; ++a) {
-    double ref = spec[(size_t)a * Lt + pick[pb.lref]];
-    for (int l = 0; l < L; ++l) pb.obs[(size_t)a * L + l] = spec[(size_t)a * Lt + pick[l]] / ref;
+  for (int a = 0; a < A; a++) {
+    double ref = pb.normalize ? spec[(size_t)a * Lt + pick[pb.lref]] : 1.0;
+    for (int l = 0; l < L; l++) pb.obs[(size_t)a * L + l] = spec[(size_t)a * Lt + pick[l]] / ref;
   }
   pb.asteroid.assign(A, "?"); pb.cls.assign(A, "?");
   std::ifstream ids(dir + "/asteroids.csv");
   std::string line;
   std::getline(ids, line);
-  for (int a = 0; a < A && std::getline(ids, line); ++a) {
+  for (int a = 0; a < A && std::getline(ids, line); a++) {
     size_t c = line.find(',');
     pb.asteroid[a] = line.substr(0, c);
     if (c != std::string::npos) pb.cls[a] = line.substr(c + 1);

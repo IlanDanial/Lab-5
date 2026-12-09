@@ -1,13 +1,13 @@
 # Lab 5. On HiPerGator: module load cuda gcc, then make.
-# Precision: the GPU kernels are FP32, the CPU reference is FP64. No fast-math unless EXTRA adds it.
+# No fast-math unless EXTRA adds it.
 NVCC    ?= nvcc
 ARCH    ?= sm_89
 NVFLAGS  = -O3 -std=c++17 -arch=$(ARCH) -Iinclude
 EXTRA   ?=
 OUT     ?= asteroid
 
-SRC     = src/main.cu src/load.cpp src/ref_cpu.cpp
-HEADERS = include/params.h include/hapke.h include/problem.h
+SRC     = src/main.cu src/catmip.cu src/load.cpp src/ref_cpu.cpp src/ref_catmip.cpp
+HEADERS = include/params.h include/hapke.h include/problem.h include/catmip.h include/catmip_host.h include/gpu_util.h
 
 all: $(OUT)
 

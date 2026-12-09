@@ -1,7 +1,8 @@
-// Asteroid mineral fitting on the GPU.
-// Usage: ./asteroid A K L E SEED [--version V] [--reps N] [--skip-ref] [--bug] [--out file.csv]
-//                                [--input dir] [--info] [--copy-test]
-//   V = 0 naive, 1 reuse the model spectra, 2 coalesced layout, 3 several pairs per thread + min in the kernel
+// Asteroid mineral fitting on the GPU
+// Usage: ./asteroid A K L E SEED [--method catmip|brute] [--reps N] [--skip-ref] [--bug] [--out file.csv]
+//          [--input dir] [--info] [--copy-test]
+//   catmip (default, K unused): [--cversion 0-3, default all] [--nm 2000] [--nsteps 10]
+//   brute: [--version 0-3, default 3]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -10,48 +11,21 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include <cuda_runtime.h>
-
+#include "catmip_host.h"
+#include "gpu_util.h"
 #include "hapke.h"
 #include "problem.h"
 
+int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversion, int reps, bool skip_ref, bool bug,
+                const std::string& out_csv);
+
 #ifndef RA
-#define RA 4   // asteroids per thread (version 3)
+#define RA 4  // asteroids per thread (version 3)
 #endif
 #ifndef RC
-#define RC 4   // candidates per thread (version 3)
+#define RC 4  // candidates per thread (version 3)
 #endif
-#define TOL 1e-3   // relative L2 error allowed on the best-fit scores
-
-#define CUDA_CHECK(call)                                                                   \
-  do {                                                                                     \
-    cudaError_t err_ = (call);                                                             \
-    if (err_ != cudaSuccess) {                                                             \
-      fprintf(stderr, "CUDA error: %s (%s:%d)\n", cudaGetErrorString(err_), __FILE__, __LINE__); \
-      exit(1);                                                                             \
-    }                                                                                      \
-  } while (0)
-
-#ifdef CPU_EMU   // my own CPU test build, not part of the submission build
-#define LAUNCH(kern, grid, block, ...)                                                     \
-  do {                                                                                     \
-    dim3 g_ = (grid), b_ = (block);                                                        \
-    blockDim = b_;                                                                         \
-    for (unsigned by = 0; by < g_.y; ++by) for (unsigned bx = 0; bx < g_.x; ++bx)          \
-      for (unsigned ty = 0; ty < b_.y; ++ty) for (unsigned tx = 0; tx < b_.x; ++tx) {      \
-        blockIdx.x = bx; blockIdx.y = by; threadIdx.x = tx; threadIdx.y = ty;              \
-        kern(__VA_ARGS__);                                                                 \
-      }                                                                                    \
-  } while (0)
-#else
-#define LAUNCH(kern, grid, block, ...)                                                     \
-  do {                                                                                     \
-    kern<<<(grid), (block)>>>(__VA_ARGS__);                                                \
-    CUDA_CHECK(cudaGetLastError());                                                        \
-  } while (0)
-#endif
-
-typedef unsigned long long u64;
+constexpr double TOL = 1e-3;  // relative L2 error allowed on the best-fit scores
 
 HD unsigned float_bits(float f) {
 #ifdef __CUDACC__
@@ -70,7 +44,7 @@ struct Dev {
   u64 *key;                      // [A] packed (score bits, candidate), version 3
 };
 
-// ---- version 0: one thread per (asteroid, candidate), everything recomputed ----
+// Version 0: one thread per (asteroid, candidate), everything recomputed
 __global__ void score_naive(const float* n, const float* k, const float* rho, const float* lambda,
                             const float* obs, float* score, int A, int K, int L, int E, int lref, u64 seed, int lend) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -80,7 +54,7 @@ __global__ void score_naive(const float* n, const float* k, const float* rho, co
   make_candidate<float>(seed, c, E, abund, grain);
   float ref = mixture_reflectance<float>(E, n + (size_t)lref * E, k + (size_t)lref * E, rho, abund, grain, lambda[lref]);
   float s = 0.0f;
-  for (int l = 0; l < lend; ++l) {
+  for (int l = 0; l < lend; l++) {
     float m = mixture_reflectance<float>(E, n + (size_t)l * E, k + (size_t)l * E, rho, abund, grain, lambda[l]);
     float d = m / ref - obs[(size_t)a * L + l];
     s += d * d;
@@ -88,20 +62,20 @@ __global__ void score_naive(const float* n, const float* k, const float* rho, co
   score[idx] = s;
 }
 
-// one thread per asteroid scans its row of the score table
+// One thread per asteroid scans its row of the score table
 __global__ void min_scan(const float* score, float* best, int* best_c, int A, int K) {
   int a = blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= A) return;
   float b = 3.0e38f; int bc = -1;
-  for (int c = 0; c < K; ++c) {
+  for (int c = 0; c < K; c++) {
     float v = score[(size_t)a * K + c];
     if (v < b) { b = v; bc = c; }
   }
   best[a] = b; best_c[a] = bc;
 }
 
-// ---- version 1: model spectrum computed once per candidate ----
-// writes model[c * stride_c + l * stride_l], normalized at lref
+// Version 1: model spectrum computed once per candidate
+// Writes model[c * stride_c + l * stride_l], normalized at lref
 __global__ void model_spectra(const float* n, const float* k, const float* rho, const float* lambda, float* model,
                               int K, int L, int E, int lref, u64 seed, size_t stride_c, size_t stride_l) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -109,7 +83,7 @@ __global__ void model_spectra(const float* n, const float* k, const float* rho, 
   float abund[MAX_E], grain[MAX_E];
   make_candidate<float>(seed, c, E, abund, grain);
   float ref = mixture_reflectance<float>(E, n + (size_t)lref * E, k + (size_t)lref * E, rho, abund, grain, lambda[lref]);
-  for (int l = 0; l < L; ++l)
+  for (int l = 0; l < L; l++)
     model[c * stride_c + l * stride_l] =
         mixture_reflectance<float>(E, n + (size_t)l * E, k + (size_t)l * E, rho, abund, grain, lambda[l]) / ref;
 }
@@ -119,47 +93,47 @@ __global__ void score_rows(const float* model, const float* obs, float* score, i
   if (idx >= (size_t)A * K) return;
   int a = (int)(idx / K), c = (int)(idx % K);
   float s = 0.0f;
-  for (int l = 0; l < lend; ++l) {
+  for (int l = 0; l < lend; l++) {
     float d = model[(size_t)c * L + l] - obs[(size_t)a * L + l];
     s += d * d;
   }
   score[idx] = s;
 }
 
-// ---- version 2: band-major arrays, so a warp reads neighboring candidates ----
+// Version 2: band-major arrays, so a warp reads neighboring candidates
 __global__ void score_bands(const float* model, const float* obs, float* score, int A, int K, int Kp, int Ap, int lend) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (size_t)A * K) return;
   int a = (int)(idx / K), c = (int)(idx % K);
   float s = 0.0f;
-  for (int l = 0; l < lend; ++l) {
+  for (int l = 0; l < lend; l++) {
     float d = model[(size_t)l * Kp + c] - obs[(size_t)l * Ap + a];
     s += d * d;
   }
   score[idx] = s;
 }
 
-// ---- version 3: RA x RC pairs per thread, best fit kept in the kernel ----
+// Version 3: RA x RC pairs per thread, best fit kept in the kernel
 __global__ void score_tile(const float* model, const float* obs, u64* key, int A, int K, int Kp, int Ap, int lend) {
   int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * RC;
   int a0 = (blockIdx.y * blockDim.y + threadIdx.y) * RA;
   if (c0 >= K || a0 >= A) return;
   float acc[RA][RC];
-  for (int i = 0; i < RA; ++i) for (int j = 0; j < RC; ++j) acc[i][j] = 0.0f;
-  for (int l = 0; l < lend; ++l) {
+  for (int i = 0; i < RA; i++) for (int j = 0; j < RC; j++) acc[i][j] = 0.0f;
+  for (int l = 0; l < lend; l++) {
     const float* mp = model + (size_t)l * Kp + c0;
     const float* op = obs + (size_t)l * Ap + a0;
     float m[RC], o[RA];
-    for (int j = 0; j < RC; ++j) m[j] = mp[j];
-    for (int i = 0; i < RA; ++i) o[i] = op[i];
-    for (int i = 0; i < RA; ++i)
-      for (int j = 0; j < RC; ++j) { float d = m[j] - o[i]; acc[i][j] += d * d; }
+    for (int j = 0; j < RC; j++) m[j] = mp[j];
+    for (int i = 0; i < RA; i++) o[i] = op[i];
+    for (int i = 0; i < RA; i++)
+      for (int j = 0; j < RC; j++) { float d = m[j] - o[i]; acc[i][j] += d * d; }
   }
-  for (int i = 0; i < RA && a0 + i < A; ++i) {
+  for (int i = 0; i < RA && a0 + i < A; i++) {
     float b = 3.0e38f; int bc = 0;
-    for (int j = 0; j < RC && c0 + j < K; ++j)
+    for (int j = 0; j < RC && c0 + j < K; j++)
       if (acc[i][j] < b) { b = acc[i][j]; bc = c0 + j; }
-    // scores are >= 0, so their bit patterns sort like the floats; ties go to the lower candidate
+    // Scores are >= 0, so their bit patterns sort like the floats; ties go to the lower candidate
     u64 mine = ((u64)float_bits(b) << 32) | (unsigned)bc;
     if (mine < key[a0 + i]) atomicMin(&key[a0 + i], mine);
   }
@@ -169,7 +143,7 @@ static int round_up(int x, int m) { return (x + m - 1) / m * m; }
 
 static void run_kernels(int v, const Dev& d, const Params& p, int lref, int Kp, int Ap, bool bug) {
   const int A = p.A, K = p.K, L = p.L, E = p.E;
-  const int lend = bug ? L - 1 : L;   // --bug: drop the last wavelength
+  const int lend = bug ? L - 1 : L;  // --bug: drop the last wavelength
   const size_t pairs = (size_t)A * K;
   dim3 b1(256), g_pairs((unsigned)((pairs + 255) / 256)), g_c((K + 255) / 256), g_a((A + 255) / 256);
   if (v == 0) {
@@ -199,8 +173,7 @@ static T* upload(const std::vector<float>& h) {
   return p;
 }
 
-// Whole GPU path: copy in, run the kernels (1 warm-up + reps timed), copy the result out.
-// times_ms gets the kernel time of each timed repeat.
+// Whole GPU path: copy in, warm-up + reps timed kernel passes, copy out
 static void gpu_fit(int v, const Problem& pb, const Params& p, int reps, bool warmup, bool bug, Fit& out,
                     std::vector<double>& times_ms) {
   const int A = p.A, K = p.K, L = p.L, E = p.E;
@@ -208,9 +181,9 @@ static void gpu_fit(int v, const Problem& pb, const Params& p, int reps, bool wa
   const int Kp = round_up(K, RC), Ap = round_up(A, RA);
   std::vector<float> hn(pb.n.begin(), pb.n.end()), hk(pb.k.begin(), pb.k.end()), hrho(pb.rho.begin(), pb.rho.end()),
       hl(pb.lambda.begin(), pb.lambda.end()), hobs;
-  if (bands) {   // obs[l * Ap + a], padded with zeros
+  if (bands) {  // obs[l * Ap + a], padded with zeros
     hobs.assign((size_t)L * Ap, 0.0f);
-    for (int a = 0; a < A; ++a) for (int l = 0; l < L; ++l) hobs[(size_t)l * Ap + a] = (float)pb.obs[(size_t)a * L + l];
+    for (int a = 0; a < A; a++) for (int l = 0; l < L; l++) hobs[(size_t)l * Ap + a] = (float)pb.obs[(size_t)a * L + l];
   } else {
     hobs.assign(pb.obs.begin(), pb.obs.end());
   }
@@ -234,7 +207,7 @@ static void gpu_fit(int v, const Problem& pb, const Params& p, int reps, bool wa
   cudaEvent_t e0, e1;
   CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
   times_ms.clear();
-  for (int r = 0; r < reps; ++r) {
+  for (int r = 0; r < reps; r++) {
     CUDA_CHECK(cudaEventRecord(e0));
     run_kernels(v, d, p, pb.lref, Kp, Ap, bug);
     CUDA_CHECK(cudaEventRecord(e1));
@@ -250,11 +223,11 @@ static void gpu_fit(int v, const Problem& pb, const Params& p, int reps, bool wa
     std::vector<float> hb(A); std::vector<int> hc(A);
     CUDA_CHECK(cudaMemcpy(hb.data(), d.best, A * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(hc.data(), d.best_c, A * sizeof(int), cudaMemcpyDeviceToHost));
-    for (int a = 0; a < A; ++a) { out.best_sse[a] = hb[a]; out.best_cand[a] = hc[a]; }
+    for (int a = 0; a < A; a++) { out.best_sse[a] = hb[a]; out.best_cand[a] = hc[a]; }
   } else {
     std::vector<u64> hkey(A);
     CUDA_CHECK(cudaMemcpy(hkey.data(), d.key, A * sizeof(u64), cudaMemcpyDeviceToHost));
-    for (int a = 0; a < A; ++a) {
+    for (int a = 0; a < A; a++) {
       unsigned bits = (unsigned)(hkey[a] >> 32); float f; memcpy(&f, &bits, 4);
       out.best_sse[a] = f; out.best_cand[a] = (int)(hkey[a] & 0xFFFFFFFFu);
     }
@@ -273,7 +246,7 @@ static void print_info() {
          q.maxBlocksPerMultiProcessor, q.sharedMemPerMultiprocessor / 1024, q.sharedMemPerBlock / 1024, q.l2CacheSize / 1024);
 }
 
-// device-to-device copy of 1 GiB: bytes read plus bytes written per second
+// Device-to-device copy of 1 GiB: bytes read plus bytes written per second
 static void copy_test() {
   const size_t bytes = (size_t)1 << 30;
   char *src, *dst;
@@ -282,7 +255,7 @@ static void copy_test() {
   cudaEvent_t e0, e1;
   CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
   std::vector<double> t;
-  for (int r = 0; r < 11; ++r) {
+  for (int r = 0; r < 11; r++) {
     CUDA_CHECK(cudaEventRecord(e0));
     CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice));
     CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
@@ -300,12 +273,18 @@ int main(int argc, char** argv) {
   Params p;
   int version = 3, reps = 10;
   bool skip_ref = false, bug = false, info = false, copy = false;
-  std::string input = "input", out_csv;
+  std::string input = "input", out_csv, method = "catmip";
+  int cversion = -1;
+  CatOpts copts;
   int pos = 0;
-  for (int i = 1; i < argc; ++i) {
+  for (int i = 1; i < argc; i++) {
     std::string s = argv[i];
     if (s == "--version" && i + 1 < argc) version = atoi(argv[++i]);
     else if (s == "--reps" && i + 1 < argc) reps = atoi(argv[++i]);
+    else if (s == "--method" && i + 1 < argc) method = argv[++i];
+    else if (s == "--cversion" && i + 1 < argc) cversion = atoi(argv[++i]);
+    else if (s == "--nm" && i + 1 < argc) copts.nm = atoi(argv[++i]);
+    else if (s == "--nsteps" && i + 1 < argc) copts.nsteps = atoi(argv[++i]);
     else if (s == "--input" && i + 1 < argc) input = argv[++i];
     else if (s == "--out" && i + 1 < argc) out_csv = argv[++i];
     else if (s == "--skip-ref") skip_ref = true;
@@ -325,6 +304,12 @@ int main(int argc, char** argv) {
 #endif
   Problem pb;
   if (!load_problem(input, p, pb)) return 2;
+  if (method == "catmip") {
+    if (cversion > 3 || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "need cversion <= 3, nm >= 2, nsteps >= 2\n"); return 2; }
+    return catmip_main(pb, p, copts, cversion, reps, skip_ref, bug, out_csv);
+  }
+  if (method != "brute") { fprintf(stderr, "unknown method %s\n", method.c_str()); return 2; }
+  if (!pb.normalize) { fprintf(stderr, "the brute-force search needs normalized spectra\n"); return 2; }
   printf("PROBLEM A=%d K=%d L=%d E=%d seed=%llu version=%d reps=%d RA=%d RC=%d%s\n", p.A, p.K, p.L, p.E,
          (unsigned long long)p.seed, version, reps, RA, RC, bug ? " BUG_INJECTED" : "");
 
@@ -338,7 +323,7 @@ int main(int argc, char** argv) {
 
   std::vector<double> t, t1;
   gpu_fit(version, pb, p, reps, true, bug, gpu, t);
-  // end to end: allocation, copies in, one kernel pass, copy out
+  // End to end: allocation, copies in, one kernel pass, copy out
   auto t0 = std::chrono::steady_clock::now();
   gpu_fit(version, pb, p, 1, false, bug, tmp, t1);
   double e2e_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -350,7 +335,7 @@ int main(int argc, char** argv) {
   int rc = 0;
   if (!skip_ref) {
     double num = 0.0, den = 0.0; int same = 0;
-    for (int a = 0; a < p.A; ++a) {
+    for (int a = 0; a < p.A; a++) {
       double e = gpu.best_sse[a] - ref.best_sse[a];
       num += e * e; den += ref.best_sse[a] * ref.best_sse[a];
       same += gpu.best_cand[a] == ref.best_cand[a];
@@ -368,15 +353,15 @@ int main(int argc, char** argv) {
     FILE* f = fopen(out_csv.c_str(), "w");
     if (!f) { fprintf(stderr, "cannot write %s\n", out_csv.c_str()); return 2; }
     fprintf(f, "asteroid,class,rms_residual");
-    for (int e = 0; e < p.E; ++e) fprintf(f, ",%s_frac", pb.mineral[e].c_str());
-    for (int e = 0; e < p.E; ++e) fprintf(f, ",%s_grain_um", pb.mineral[e].c_str());
+    for (int e = 0; e < p.E; e++) fprintf(f, ",%s_frac", pb.mineral[e].c_str());
+    for (int e = 0; e < p.E; e++) fprintf(f, ",%s_grain_um", pb.mineral[e].c_str());
     fprintf(f, "\n");
     double abund[MAX_E], grain[MAX_E];
-    for (int a = 0; a < p.A; ++a) {
+    for (int a = 0; a < p.A; a++) {
       make_candidate<double>(p.seed, gpu.best_cand[a], p.E, abund, grain);
       fprintf(f, "%s,%s,%.5f", pb.asteroid[a].c_str(), pb.cls[a].c_str(), std::sqrt(gpu.best_sse[a] / p.L));
-      for (int e = 0; e < p.E; ++e) fprintf(f, ",%.4f", abund[e]);
-      for (int e = 0; e < p.E; ++e) fprintf(f, ",%.1f", grain[e]);
+      for (int e = 0; e < p.E; e++) fprintf(f, ",%.4f", abund[e]);
+      for (int e = 0; e < p.E; e++) fprintf(f, ",%.1f", grain[e]);
       fprintf(f, "\n");
     }
     fclose(f);
