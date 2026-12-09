@@ -24,3 +24,6 @@ report.md
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# Binaries
+/ref
