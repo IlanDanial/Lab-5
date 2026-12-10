@@ -10,6 +10,22 @@ constexpr double CAT_GHI = 800.0;
 constexpr double CAT_BTOL = 0.005;   // stop when 1 - beta < btol
 constexpr double CAT_TWO_PI = 6.283185307179586;
 
+// Version 8: exp(-x), x >= 0, from a table of exp(-i/256) and a short series in the remainder
+#ifndef EXP_TABLE
+#define EXP_TABLE 1  // 0: exact exp in the version 4 tile kernel
+#endif
+constexpr int EXP_PER_UNIT = 256;      // table step h = 1/256
+constexpr int EXP_N = 40 * 256;        // x >= 40 gives 0 (exp(-40) = 4e-18)
+
+// tab[i] = exp(-i h), i = 0 .. EXP_N; truncation error of the series h^5/120 = 8e-15 relative
+template <typename T>
+HD T cat_exp_neg(const T* tab, T x) {
+  unsigned i = (unsigned)(int)(x * (T)EXP_PER_UNIT);
+  if (i >= (unsigned)EXP_N) return 0;
+  T d = x - (T)i * (T)(1.0 / EXP_PER_UNIT);  // exact, 0 <= d < h
+  return tab[i] * (1 + d * (-1 + d * ((T)0.5 + d * ((T)(-1.0 / 6.0) + d * (T)(1.0 / 24.0)))));
+}
+
 // Counter slots within one (asteroid, stage, sample)
 constexpr int SLOT_INIT_GRAIN = 0;   // + e
 constexpr int SLOT_INIT_ABUND = 16;  // + e

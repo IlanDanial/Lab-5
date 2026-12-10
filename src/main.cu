@@ -1,6 +1,6 @@
 // Asteroid mineral fitting on the GPU
 // Usage: ./asteroid A K L E SEED [--method catmip|brute] [--reps N] [--skip-ref] [--bug] [--out file.csv]
-//          [--input dir] [--info] [--copy-test]
+//          [--input dir] [--info] [--copy-test] [--exp-test]
 //   catmip (default, K unused): [--cversion V, default all] [--nm 2000] [--nsteps 10]
 //   brute: [--version 0-3, default 3]
 // Built with USE_MPI (make mpi): mpirun -np X ./asteroid_mpi ..., one GPU per rank, catmip version 4 path only
@@ -270,10 +270,32 @@ static void copy_test() {
 }
 #endif
 
+// Largest difference between the exp table of version 8 and std::exp(-x) over [0, 45]
+static void exp_test() {
+  const std::vector<double> tab = cat_exp_table();
+  const double xmax = (double)EXP_N / EXP_PER_UNIT;
+  double rel = 0.0, abs_ = 0.0, xrel = 0.0, xabs = 0.0;
+  long n = 0;
+  auto probe = [&](double x) {
+    if (x < 0.0) return;
+    double d = std::fabs(cat_exp_neg<double>(tab.data(), x) - std::exp(-x));
+    if (d > abs_) { abs_ = d; xabs = x; }
+    if (x < xmax && d / std::exp(-x) > rel) { rel = d / std::exp(-x); xrel = x; }  // relative only where the table is used
+    ++n;
+  };
+  for (long j = 0; j <= 4500000; j++) probe(j * 1.0e-5);
+  for (int i = 0; i <= 45 * EXP_PER_UNIT; i++) {  // grid points and their neighbours
+    double x = (double)i / EXP_PER_UNIT;
+    probe(x); probe(std::nextafter(x, 0.0)); probe(std::nextafter(x, 100.0));
+  }
+  printf("EXPTABLE h=1/%d xmax=%.0f entries=%d samples=%ld max_rel_diff=%.3e at x=%.6f (x < xmax) max_abs_diff=%.3e at x=%.6f\n",
+         EXP_PER_UNIT, xmax, EXP_N + 1, n, rel, xrel, abs_, xabs);
+}
+
 static int run_main(int argc, char** argv, const CatPar& par) {
   Params p;
   int version = 3, reps = 10;
-  bool skip_ref = false, bug = false, info = false, copy = false;
+  bool skip_ref = false, bug = false, info = false, copy = false, exptest = false;
   std::string input = "input", out_csv, method = "catmip";
   int cversion = -1;
   CatOpts copts;
@@ -294,6 +316,7 @@ static int run_main(int argc, char** argv, const CatPar& par) {
     else if (s == "--bug") bug = true;
     else if (s == "--info") info = true;
     else if (s == "--copy-test") copy = true;
+    else if (s == "--exp-test") exptest = true;
     else if (s[0] != '-' && pos < 5) {
       if (pos == 0) p.A = atoi(argv[i]); else if (pos == 1) p.K = atoi(argv[i]); else if (pos == 2) p.L = atoi(argv[i]);
       else if (pos == 3) p.E = atoi(argv[i]); else p.seed = strtoull(argv[i], nullptr, 10);
@@ -301,6 +324,7 @@ static int run_main(int argc, char** argv, const CatPar& par) {
     } else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
   }
   if (version < 0 || version > 3 || reps < 1) { fprintf(stderr, "need 0 <= version <= 3 and reps >= 1\n"); return 2; }
+  if (exptest) { if (par.rank == 0) exp_test(); return 0; }
 #ifndef CPU_EMU
   if (info && par.rank == 0) print_info();
   if (copy) { if (par.rank == 0) copy_test(); return 0; }

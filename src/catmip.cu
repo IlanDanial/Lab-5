@@ -7,6 +7,7 @@
 // Version 5: version 4 with the per-thread arrays sized for 6 minerals (MAX_E), not 16
 // Version 6: version 5 with the stage bookkeeping in kernels (versions 0 to 3 keep it on the host)
 // Version 7: version 6 on X GPUs, one MPI rank each; the bands are split across the ranks (build with USE_MPI)
+// Version 8: version 7 with the band terms and an exp table kept in global memory (EXP_TABLE=0: exact exp)
 //   USE_NCCL: the row sums of the ranks are added on the GPUs, in the same stream as the kernels
 #include <algorithm>
 #include <chrono>
@@ -48,9 +49,9 @@ constexpr double BOOK_TOL = 1e-9;    // stage 1 beta and Cholesky factor, kernel
 // Version 4 tile: one block of 32 x 8 threads covers 32*SPT samples x 8*BPT bands
 constexpr int TILE_SAMPLES = 32 * SPT, TILE_BANDS = 8 * BPT;
 constexpr int TILE_SW = 2 * MAX_E + 1;  // doubles per sample: f, g, normalizer
-constexpr int TILE_BYTES = TILE_BANDS * MAX_E * 4 * 8 + TILE_SAMPLES * (TILE_SW * 8 + 4);
+constexpr int TILE_BYTES = TILE_SAMPLES * (TILE_SW * 8 + 4);  // version 8: sample terms only
 constexpr bool TILE_FITS = TILE_BYTES <= 48 * 1024;  // default shared memory per block
-constexpr int TILE_NS = TILE_FITS ? TILE_SAMPLES : 1, TILE_NB = TILE_FITS ? TILE_BANDS : 1;
+constexpr int TILE_NS = TILE_FITS ? TILE_SAMPLES : 1;
 
 template <typename T>
 __global__ void cat_init_kernel(CatTab<T> tb, const T* obs, T* grain, T* abund, T* llk, int A, int nm, u64 seed, int nb) {
@@ -192,13 +193,24 @@ __global__ void cat_grid_reuse_kernel(CatTab<T> tb, const T* obs, const T* grain
   }
 }
 
-// Version 4. Same elements as version 3, terms filled once per block into shared memory
+// Version 8. Band-only terms of every (band, mineral), computed once per run: se, si, c, a at bt[(l*E + e)*4]
 template <typename T>
-__global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
-                                     const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
-  SHARED T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
+__global__ void cat_bandterm_kernel(CatTab<T> tb, T* bt) {
+  int it = blockIdx.x * blockDim.x + threadIdx.x;
+  if (it >= tb.L * tb.E) return;
+  T* b = bt + (size_t)it * 4;
+  cat_band_terms(tb.n[it], tb.k[it], tb.lambda[it / tb.E], b, b + 1, b + 2, b + 3);
+}
+
+// Version 4. Same elements as version 3, sample terms filled once per block into shared memory.
+// Version 8: band terms read from global memory (bt), exp from the table et
+template <typename T>
+__global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* bt, const T* et, const T* obs, const T* grain, const T* abund,
+                                     const T* ref, const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
+  SHARED T shs[TILE_NS * TILE_SW];
   SHARED int shrow[TILE_NS];  // asteroid of each sample, -1 = skip
   if (!TILE_FITS) return;  // never launched in that case, see catmip_main
+  (void)et;                // not read when EXP_TABLE=0
   const size_t ns = (size_t)A * nm, s0 = (size_t)blockIdx.x * TILE_SAMPLES;
   const int l0 = lb + blockIdx.y * TILE_BANDS, E = tb.E;
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -209,12 +221,6 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
   const int nth = blockDim.x * blockDim.y;
   {
 #endif
-    for (int it = tid; it < TILE_BANDS * E; it += nth) {
-      int jb = it / E, e = it % E, l = l0 + jb;
-      if (l >= nb) continue;
-      T* b = shb + (jb * MAX_E + e) * 4;  // se, si, c, a
-      cat_band_terms(tb.n[(size_t)l * E + e], tb.k[(size_t)l * E + e], tb.lambda[l], b, b + 1, b + 2, b + 3);
-    }
     for (int it = tid; it < TILE_SAMPLES; it += nth) {
       size_t idx = s0 + it;
       T* f = shs + it * TILE_SW;
@@ -236,9 +242,9 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
   __syncthreads();
 #endif
   for (int j = 0; j < BPT; j++) {
-    int jb = threadIdx.y * BPT + j, l = l0 + jb;
+    int l = l0 + threadIdx.y * BPT + j;
     if (l >= nb) break;
-    const T* b = shb + jb * MAX_E * 4;
+    const T* b = bt + (size_t)l * E * 4;
     for (int i = 0; i < SPT; i++) {
       int is = threadIdx.x * SPT + i;
       if (shrow[is] < 0) continue;
@@ -246,7 +252,11 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
       const T* g = f + MAX_E;
       T w = 0;
       for (int e = 0; e < E; e++) {
+#if EXP_TABLE
+        T th = cat_exp_neg(et, b[e * 4 + 3] * g[e]);
+#else
         T th = std::exp(-b[e * 4 + 3] * g[e]);
+#endif
         w += f[e] * (b[e * 4] + b[e * 4 + 2] * th / (1 - b[e * 4 + 1] * th));
       }
       T d = obs[(size_t)shrow[is] * tb.L + l] - hapke_reflectance(w) / f[2 * MAX_E];
@@ -492,10 +502,11 @@ static T* dev_upload(const std::vector<T>& h) {
 
 template <typename T>
 static void launch_grid(int cv, dim3 grid, dim3 block, CatTab<T> tb, const T* obs, const T* grain, const T* abund,
-                        const T* ref, const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
+                        const T* ref, const unsigned char* flag, T* sq, int A, int nm, int lb, int nb, const T* bt,
+                        const T* et) {
   if (grid.y == 0) return;  // no bands on this rank
   if (cv == 4) {
-    LAUNCH(cat_grid_tile_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
+    LAUNCH(cat_grid_tile_kernel<T>, grid, block, tb, bt, et, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
   } else if (cv == 3) {
     LAUNCH(cat_grid_reuse_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
   } else {
@@ -559,6 +570,13 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   if (cv >= 1) {
     dyg = dev_alloc<T>(ns * E); dya = dev_alloc<T>(ns * E); dref = dev_alloc<T>(ns); dsq = dev_alloc<T>(ns * L);
     dflag = dev_alloc<unsigned char>(ns);
+  }
+  // Version 8: band terms [L*E*4] and the exp table, built once per run, in global memory
+  T *dbt = nullptr, *dexp = nullptr;
+  if (cv == 4) {
+    dbt = dev_alloc<T>((size_t)L * E * 4);
+    const std::vector<double> et = cat_exp_table();
+    dexp = dev_upload(std::vector<T>(et.begin(), et.end()));
   }
   T* dpart = nullptr;  // row sums over this rank's bands, then over all bands
   double *hpart = nullptr, *hsum = nullptr;  // pinned
@@ -627,8 +645,11 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   if (cv == 0) {
     LAUNCH(cat_init_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, p.seed, nb);
   } else {
+    if (cv == 4) {
+      LAUNCH(cat_bandterm_kernel<T>, dim3((unsigned)((L * E + 255) / 256)), block, tb, dbt);
+    }
     LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 1);
-    launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le);
+    launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le, dbt, dexp);
     LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, lb, le);
   }
   if (IN_STREAM) combine(dllk);
@@ -716,7 +737,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     } else {
       for (int t = 0; t < o.nsteps - 1; t++) {
         LAUNCH(cat_propose_kernel<T>, grid, block, tb, dgrain, dyg, dya, dref, dflag, dchol, dactive, A, nm, stage, t, p.seed);
-        launch_grid<T>(cv, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, lb, le);
+        launch_grid<T>(cv, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, lb, le, dbt, dexp);
         if (split) {  // this rank's part of every row sum, then the sum over the ranks
           LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dpart, A, nm, L, lb, le);
           if (!IN_STREAM) kend();
@@ -828,7 +849,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
       LAUNCH(cat_llk_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, nb);
     } else {
       LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 0);
-      launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le);
+      launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le, dbt, dexp);
       LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, lb, le);
       combine(dllk);
     }
@@ -851,7 +872,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   cudaFree(dgrain); cudaFree(dabund); cudaFree(dllk); cudaFree(dbeta); cudaFree(dchol); cudaFree(dacc); cudaFree(dactive);
   cudaFree(dyg); cudaFree(dya); cudaFree(dref); cudaFree(dsq); cudaFree(dflag);
   cudaFree(dg2); cudaFree(da2); cudaFree(dl2); cudaFree(dcum); cudaFree(ddb); cudaFree(dcm2);
-  cudaFree(dpick); cudaFree(dsrc); cudaFree(dev); cudaFree(dpart);
+  cudaFree(dpick); cudaFree(dsrc); cudaFree(dev); cudaFree(dpart); cudaFree(dbt); cudaFree(dexp);
   if (hpart) { cudaFreeHost(hpart); cudaFreeHost(hsum); }
 }
 

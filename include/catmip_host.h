@@ -1,6 +1,8 @@
 // Host side of CATMIP: per-stage bookkeeping shared by the CPU reference and the GPU path
 #pragma once
+#include <cmath>
 #include <vector>
+#include "catmip.h"
 #include "problem.h"
 
 constexpr int CAT_NVERSIONS = 5;  // GPU versions selectable with --cversion
@@ -43,3 +45,10 @@ void cat_summarize(const double* grain, const double* abund, const double* llk, 
 void reference_catmip(const Problem& pb, const Params& p, const CatOpts& o, std::vector<CatResult>& out,
                       std::vector<double>* final_grain = nullptr, std::vector<double>* final_abund = nullptr,
                       std::vector<double>* final_llk = nullptr);
+
+// Table for cat_exp_neg
+inline std::vector<double> cat_exp_table() {
+  std::vector<double> t(EXP_N + 1);
+  for (int i = 0; i <= EXP_N; i++) t[i] = std::exp(-(double)i / EXP_PER_UNIT);
+  return t;
+}
