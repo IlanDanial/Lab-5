@@ -28,11 +28,7 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
 constexpr double TOL = 1e-3;  // relative L2 error allowed on the best-fit scores
 
 HD unsigned float_bits(float f) {
-#ifdef __CUDACC__
-  return __float_as_uint(f);
-#else
   unsigned u; memcpy(&u, &f, 4); return u;
-#endif
 }
 
 struct Dev {
