@@ -3,6 +3,7 @@
 // Version 1: data parallel, each Metropolis step is a sweep over the samples x bands grid
 // Version 2: version 1's kernels, the experiment is the SPT x BPT build setting
 // Version 3: the grid kernel reuses sample terms and band terms inside a thread
+// Version 4: sample terms and band terms computed once per block, in shared memory
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -18,11 +19,21 @@ constexpr double ABUND_TOL = 0.06;   // mean abundance vs the reference, absolut
 constexpr double REPLAY_TOL = 0.01;  // share of samples allowed to differ after one replayed stage
 
 #ifndef SPT
-#define SPT 1  // samples per thread (versions 1 to 3)
+#define SPT 1  // samples per thread (versions 1 to 4)
 #endif
 #ifndef BPT
-#define BPT 1  // bands per thread (versions 1 to 3)
+#define BPT 1  // bands per thread (versions 1 to 4)
 #endif
+#ifndef TILE_E
+#define TILE_E 6  // minerals in the shared-memory layout of version 4
+#endif
+
+// Version 4 tile: one block of 32 x 8 threads covers 32*SPT samples x 8*BPT bands
+constexpr int TILE_SAMPLES = 32 * SPT, TILE_BANDS = 8 * BPT;
+constexpr int TILE_SW = 2 * TILE_E + 1;  // doubles per sample: f, g, normalizer
+constexpr int TILE_BYTES = TILE_BANDS * TILE_E * 4 * 8 + TILE_SAMPLES * (TILE_SW * 8 + 4);
+constexpr bool TILE_FITS = TILE_BYTES <= 48 * 1024;  // default shared memory per block
+constexpr int TILE_NS = TILE_FITS ? TILE_SAMPLES : 1, TILE_NB = TILE_FITS ? TILE_BANDS : 1;
 
 template <typename T>
 __global__ void cat_init_kernel(CatTab<T> tb, const T* obs, T* grain, T* abund, T* llk, int A, int nm, u64 seed, int nb) {
@@ -164,6 +175,74 @@ __global__ void cat_grid_reuse_kernel(CatTab<T> tb, const T* obs, const T* grain
   }
 }
 
+// Version 4. Same elements as version 3, terms filled once per block into shared memory
+template <typename T>
+__global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
+                                     const unsigned char* flag, T* sq, int A, int nm, int nb) {
+#ifdef CPU_EMU
+  static T shb[TILE_NB * TILE_E * 4], shs[TILE_NS * TILE_SW];
+  static int shrow[TILE_NS];
+#else
+  __shared__ T shb[TILE_NB * TILE_E * 4], shs[TILE_NS * TILE_SW];
+  __shared__ int shrow[TILE_NS];  // asteroid of each sample, -1 = skip
+#endif
+  if (!TILE_FITS) return;  // never launched in that case, see catmip_main
+  const size_t ns = (size_t)A * nm, s0 = (size_t)blockIdx.x * TILE_SAMPLES;
+  const int l0 = blockIdx.y * TILE_BANDS, E = tb.E;
+  const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+#ifdef CPU_EMU
+  const int nth = 1;  // threads run one after another: thread 0 fills the whole tile
+  if (tid == 0) {
+#else
+  const int nth = blockDim.x * blockDim.y;
+  {
+#endif
+    for (int it = tid; it < TILE_BANDS * E; it += nth) {
+      int jb = it / E, e = it % E, l = l0 + jb;
+      if (l >= nb) continue;
+      T* b = shb + (jb * TILE_E + e) * 4;  // se, si, c, a
+      cat_band_terms(tb.n[(size_t)l * E + e], tb.k[(size_t)l * E + e], tb.lambda[l], b, b + 1, b + 2, b + 3);
+    }
+    for (int it = tid; it < TILE_SAMPLES; it += nth) {
+      size_t idx = s0 + it;
+      T* f = shs + it * TILE_SW;
+      T* g = f + TILE_E;
+      shrow[it] = -1;
+      if (idx >= ns || !flag[idx]) continue;
+      shrow[it] = (int)(idx / nm);
+      T sum = 0;
+      for (int e = 0; e < E; e++) {
+        g[e] = grain[idx * E + e];
+        f[e] = abund[idx * E + e] / (tb.rho[e] * g[e]);  // wtperctof.m
+        sum += f[e];
+      }
+      for (int e = 0; e < E; e++) f[e] /= sum;
+      f[2 * TILE_E] = ref[idx];
+    }
+  }
+#ifndef CPU_EMU
+  __syncthreads();
+#endif
+  for (int j = 0; j < BPT; j++) {
+    int jb = threadIdx.y * BPT + j, l = l0 + jb;
+    if (l >= nb) break;
+    const T* b = shb + jb * TILE_E * 4;
+    for (int i = 0; i < SPT; i++) {
+      int is = threadIdx.x * SPT + i;
+      if (shrow[is] < 0) continue;
+      const T* f = shs + is * TILE_SW;
+      const T* g = f + TILE_E;
+      T w = 0;
+      for (int e = 0; e < E; e++) {
+        T th = std::exp(-b[e * 4 + 3] * g[e]);
+        w += f[e] * (b[e * 4] + b[e * 4 + 2] * th / (1 - b[e * 4 + 1] * th));
+      }
+      T d = obs[(size_t)shrow[is] * tb.L + l] - hapke_reflectance(w) / f[2 * TILE_E];
+      sq[(s0 + is) * tb.L + l] = d * d;
+    }
+  }
+}
+
 // Row sums of sq in band order, as log likelihoods
 template <typename T>
 __global__ void cat_rowsum_kernel(const T* sq, T* llk, int A, int nm, int L, int nb) {
@@ -211,7 +290,9 @@ static T* dev_upload(const std::vector<T>& h) {
 template <typename T>
 static void launch_grid(int cv, dim3 grid, dim3 block, CatTab<T> tb, const T* obs, const T* grain, const T* abund,
                         const T* ref, const unsigned char* flag, T* sq, int A, int nm, int nb) {
-  if (cv == 3) {
+  if (cv == 4) {
+    LAUNCH(cat_grid_tile_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+  } else if (cv == 3) {
     LAUNCH(cat_grid_reuse_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
   } else {
     LAUNCH(cat_grid_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
@@ -251,7 +332,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   std::vector<double> dg((size_t)nm * E);
 
   dim3 block(256), grid((unsigned)((ns + 255) / 256));
-  // Versions 1 to 3: proposals, normalizers, evaluate flags, squared residuals [sample][band]
+  // Versions 1 to 4: proposals, normalizers, evaluate flags, squared residuals [sample][band]
   T *dyg = nullptr, *dya = nullptr, *dref = nullptr, *dsq = nullptr;
   unsigned char* dflag = nullptr;
   if (cv >= 1) {
@@ -423,6 +504,12 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
 
   int rc = 0;
   for (int cv = (cversion < 0 ? 0 : cversion); cv <= (cversion < 0 ? CAT_NVERSIONS - 1 : cversion); cv++) {
+    if (cv == 4 && (!TILE_FITS || p.E > TILE_E)) {
+      printf("SKIP method=catmip cversion=4 does not fit in shared memory: SPT=%d BPT=%d E=%d TILE_E=%d needs %d of %d bytes\n",
+             SPT, BPT, p.E, TILE_E, TILE_BYTES, 48 * 1024);
+      rc = 1;
+      continue;
+    }
     CatCheck check;
     std::vector<double> kms, ems;
     double ev = 0.0;
