@@ -3,6 +3,7 @@
 //          [--input dir] [--info] [--copy-test]
 //   catmip (default, K unused): [--cversion V, default all] [--nm 2000] [--nsteps 10]
 //   brute: [--version 0-3, default 3]
+// Built with USE_MPI (make mpi): mpirun -np X ./asteroid_mpi ..., one GPU per rank, catmip version 4 path only
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,9 +16,12 @@
 #include "gpu_util.h"
 #include "hapke.h"
 #include "problem.h"
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 
-int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversion, int reps, bool skip_ref, bool bug,
-                const std::string& out_csv);
+int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, const CatPar& par, int cversion, int reps,
+                bool skip_ref, bool bug, const std::string& out_csv);
 
 #ifndef RA
 #define RA 4  // asteroids per thread (version 3)
@@ -265,7 +269,7 @@ static void copy_test() {
 }
 #endif
 
-int main(int argc, char** argv) {
+static int run_main(int argc, char** argv, const CatPar& par) {
   Params p;
   int version = 3, reps = 10;
   bool skip_ref = false, bug = false, info = false, copy = false;
@@ -296,14 +300,21 @@ int main(int argc, char** argv) {
   }
   if (version < 0 || version > 3 || reps < 1) { fprintf(stderr, "need 0 <= version <= 3 and reps >= 1\n"); return 2; }
 #ifndef CPU_EMU
-  if (info) print_info();
-  if (copy) { copy_test(); return 0; }
+  if (info && par.rank == 0) print_info();
+  if (copy) { if (par.rank == 0) copy_test(); return 0; }
 #endif
+  if (par.size > 1) {  // more than one rank: only the version 4 path splits its bands
+    if (cversion < 0) cversion = 4;
+    if (method != "catmip" || cversion != 4 || copts.host_book) {
+      if (par.rank == 0) fprintf(stderr, "with more than one rank only catmip --cversion 4 without --host-book runs\n");
+      return 2;
+    }
+  }
   Problem pb;
   if (!load_problem(input, p, pb)) return 2;
   if (method == "catmip") {
     if (cversion >= CAT_NVERSIONS || copts.nm < 2 || copts.nsteps < 2 || copts.nsteps > 16) { fprintf(stderr, "bad --cversion, --nm or --nsteps (2 <= nsteps <= 16)\n"); return 2; }
-    return catmip_main(pb, p, copts, cversion, reps, skip_ref, bug, out_csv);
+    return catmip_main(pb, p, copts, par, cversion, reps, skip_ref, bug, out_csv);
   }
   if (method != "brute") { fprintf(stderr, "unknown method %s\n", method.c_str()); return 2; }
   if (!pb.normalize) { fprintf(stderr, "the brute-force search needs normalized spectra\n"); return 2; }
@@ -364,4 +375,27 @@ int main(int argc, char** argv) {
     fclose(f);
   }
   return rc;
+}
+
+int main(int argc, char** argv) {
+  CatPar par;
+#ifdef USE_MPI
+  MPI_Init(&argc, &argv);
+  MPI_Comm_rank(MPI_COMM_WORLD, &par.rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &par.size);
+  // one GPU per rank, chosen by the rank's position on its node
+  MPI_Comm node;
+  int local = 0;
+  MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+  MPI_Comm_rank(node, &local);
+  MPI_Comm_free(&node);
+  CUDA_CHECK(cudaGetDeviceCount(&par.ngpu));
+  par.gpu = local % par.ngpu;
+  CUDA_CHECK(cudaSetDevice(par.gpu));
+#endif
+  int rc = run_main(argc, argv, par);
+#ifdef USE_MPI
+  MPI_Finalize();
+#endif
+  return par.rank == 0 ? rc : 0;
 }

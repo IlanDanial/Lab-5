@@ -6,6 +6,7 @@
 // Version 4: sample terms and band terms computed once per block, in shared memory
 // Version 5: version 4 with the per-thread arrays sized for 6 minerals (MAX_E), not 16
 // Version 6: version 5 with the stage bookkeeping in kernels (versions 0 to 3 keep it on the host)
+// Version 7: version 6 on X GPUs, one MPI rank each; the bands are split across the ranks (build with USE_MPI)
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,6 +16,9 @@
 #include "catmip.h"
 #include "catmip_host.h"
 #include "gpu_util.h"
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 
 constexpr double MODEL_TOL = 1e-9;   // relative L2 error of the kernel's log likelihoods
 constexpr double ABUND_TOL = 0.06;   // mean abundance vs the reference, absolute-reflectance input only
@@ -108,12 +112,12 @@ __global__ void cat_propose_kernel(CatTab<T> tb, const T* grain, T* yg, T* ya, T
   flag[idx] = 1;
 }
 
-// One thread per SPT samples x BPT bands: squared residual of each element, sq[sample][band]
+// One thread per SPT samples x BPT bands: squared residual of each element, sq[sample][band], bands lb to nb - 1
 template <typename T>
 __global__ void cat_grid_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
-                                const unsigned char* flag, T* sq, int A, int nm, int nb) {
+                                const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
   size_t s0 = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * SPT;
-  int l0 = (blockIdx.y * blockDim.y + threadIdx.y) * BPT;
+  int l0 = lb + (blockIdx.y * blockDim.y + threadIdx.y) * BPT;
   const size_t ns = (size_t)A * nm;
   for (int i = 0; i < SPT; i++) {
     size_t idx = s0 + i;
@@ -134,9 +138,9 @@ __global__ void cat_grid_kernel(CatTab<T> tb, const T* obs, const T* grain, cons
 // Version 3. Same tile, but sample terms and band terms are computed once per thread and reused
 template <typename T>
 __global__ void cat_grid_reuse_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
-                                      const unsigned char* flag, T* sq, int A, int nm, int nb) {
+                                      const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
   size_t s0 = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * SPT;
-  int l0 = (blockIdx.y * blockDim.y + threadIdx.y) * BPT;
+  int l0 = lb + (blockIdx.y * blockDim.y + threadIdx.y) * BPT;
   const size_t ns = (size_t)A * nm;
   const int E = tb.E;
   T f[SPT][MAX_E], g[SPT][MAX_E], rf[SPT];
@@ -178,17 +182,12 @@ __global__ void cat_grid_reuse_kernel(CatTab<T> tb, const T* obs, const T* grain
 // Version 4. Same elements as version 3, terms filled once per block into shared memory
 template <typename T>
 __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
-                                     const unsigned char* flag, T* sq, int A, int nm, int nb) {
-#ifdef CPU_EMU
-  static T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
-  static int shrow[TILE_NS];
-#else
-  __shared__ T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
-  __shared__ int shrow[TILE_NS];  // asteroid of each sample, -1 = skip
-#endif
+                                     const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
+  SHARED T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
+  SHARED int shrow[TILE_NS];  // asteroid of each sample, -1 = skip
   if (!TILE_FITS) return;  // never launched in that case, see catmip_main
   const size_t ns = (size_t)A * nm, s0 = (size_t)blockIdx.x * TILE_SAMPLES;
-  const int l0 = blockIdx.y * TILE_BANDS, E = tb.E;
+  const int l0 = lb + blockIdx.y * TILE_BANDS, E = tb.E;
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
 #ifdef CPU_EMU
   const int nth = 1;  // threads run one after another: thread 0 fills the whole tile
@@ -243,27 +242,32 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
   }
 }
 
-// Row sums of sq in band order, as log likelihoods
+// Row sums of sq over bands lb to nb - 1 in band order, as log likelihoods
 template <typename T>
-__global__ void cat_rowsum_kernel(const T* sq, T* llk, int A, int nm, int L, int nb) {
+__global__ void cat_rowsum_kernel(const T* sq, T* llk, int A, int nm, int L, int lb, int nb) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (size_t)A * nm) return;
   T sum = 0;
-  for (int l = 0; l < nb; l++) sum += sq[idx * L + l];
+  for (int l = lb; l < nb; l++) sum += sq[idx * L + l];
   llk[idx] = (T)(-0.5 / CAT_VAR) * sum;
 }
 
-// One thread per sample: row sum, Metropolis test, update
+// One thread per sample: row sum (taken from rs if given), Metropolis test, update
 template <typename T>
-__global__ void cat_accept_kernel(const T* sq, const T* yg, const T* ya, const unsigned char* flag, T* grain, T* abund,
+__global__ void cat_accept_kernel(const T* sq, const T* rs, const T* yg, const T* ya, const unsigned char* flag, T* grain, T* abund,
                                   T* llk, unsigned char* acc, const T* beta, int A, int nm, int E, int L, int nb, int stage,
                                   int t, u64 seed) {
   size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (size_t)A * nm || !flag[idx]) return;
   int a = (int)(idx / nm), s = (int)(idx % nm);
-  T sum = 0;
-  for (int l = 0; l < nb; l++) sum += sq[idx * L + l];
-  T ly = (T)(-0.5 / CAT_VAR) * sum;
+  T ly;
+  if (rs) {
+    ly = rs[idx];
+  } else {
+    T sum = 0;
+    for (int l = 0; l < nb; l++) sum += sq[idx * L + l];
+    ly = (T)(-0.5 / CAT_VAR) * sum;
+  }
   T u = cat_uniform<T>(seed, a, stage, s, SLOT_STEP + 64 * t + 48);
   int n = 16;  // one model evaluation, see cat_chain
   if (u <= std::exp(beta[a] * (ly - llk[idx]))) {
@@ -475,13 +479,14 @@ static T* dev_upload(const std::vector<T>& h) {
 
 template <typename T>
 static void launch_grid(int cv, dim3 grid, dim3 block, CatTab<T> tb, const T* obs, const T* grain, const T* abund,
-                        const T* ref, const unsigned char* flag, T* sq, int A, int nm, int nb) {
+                        const T* ref, const unsigned char* flag, T* sq, int A, int nm, int lb, int nb) {
+  if (grid.y == 0) return;  // no bands on this rank
   if (cv == 4) {
-    LAUNCH(cat_grid_tile_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+    LAUNCH(cat_grid_tile_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
   } else if (cv == 3) {
-    LAUNCH(cat_grid_reuse_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+    LAUNCH(cat_grid_reuse_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
   } else {
-    LAUNCH(cat_grid_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+    LAUNCH(cat_grid_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, lb, nb);
   }
 }
 
@@ -496,17 +501,24 @@ struct CatCheck {
 struct CatRun {
   double kernel_ms = 0.0, book_ms = 0.0, evals = 0.0;  // book_ms: bookkeeping kernels, counted in kernel_ms
   double h2d = 0.0, d2h = 0.0;                         // bytes over the bus inside the stage loop
+  double comm_ms = 0.0;                                // version 7: copies to the host and back, MPI
 };
 
 // One full run; check may be null
 template <typename T>
-static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts& o, bool bug, std::vector<CatResult>& out,
+static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts& o, const CatPar& par, bool bug,
+                       std::vector<CatResult>& out,
                        CatRun* run, const std::vector<double>* ref_grain, const std::vector<double>* ref_abund,
                        const std::vector<double>* ref_llk, CatCheck* check) {
   const int A = p.A, L = p.L, E = p.E, nm = o.nm;
   const int nb = bug ? L - std::max(1, L / 8) : L;  // --bug: the kernels ignore the last eighth of the bands
   const size_t ns = (size_t)A * nm;
   const bool gbook = cv == 4 && !o.host_book;       // version 6: stage bookkeeping in kernels
+  // Version 7: rank r of X owns a contiguous range of bands, the first L % X ranks one more
+  const bool split = par.size > 1, root = par.rank == 0;
+  const int b0 = par.rank * (L / par.size) + std::min(par.rank, L % par.size);
+  const int b1 = b0 + L / par.size + (par.rank < L % par.size);
+  const int lb = std::min(b0, nb), le = std::min(b1, nb);
 
   std::vector<T> hn(pb.n.begin(), pb.n.end()), hk(pb.k.begin(), pb.k.end()), hrho(pb.rho.begin(), pb.rho.end()),
       hl(pb.lambda.begin(), pb.lambda.end()), hobs(pb.obs.begin(), pb.obs.end());
@@ -534,6 +546,12 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     dyg = dev_alloc<T>(ns * E); dya = dev_alloc<T>(ns * E); dref = dev_alloc<T>(ns); dsq = dev_alloc<T>(ns * L);
     dflag = dev_alloc<unsigned char>(ns);
   }
+  T* dpart = nullptr;  // row sums over this rank's bands, then over all bands
+  std::vector<double> hpart, hsum;
+  if (split) {
+    dpart = dev_alloc<T>(ns); hpart.resize(ns); hsum.resize(ns);
+    CUDA_CHECK(cudaMemset(dsq, 0, ns * L * sizeof(T)));
+  }
   // Version 6: second sample buffers, scratch and per-asteroid state
   T *dg2 = nullptr, *da2 = nullptr, *dl2 = nullptr, *dcum = nullptr, *ddb = nullptr, *dcm2 = nullptr;
   int *dpick = nullptr, *dsrc = nullptr, *dev = nullptr;
@@ -548,13 +566,14 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     bk = {dbeta, ddb, dcm2, dchol, dactive, dev};
   }
   // x over sample groups (grid.y is limited to 65535), y over band groups
-  dim3 block2(32, 8), grid2((unsigned)(((ns + SPT - 1) / SPT + 31) / 32), (unsigned)(((nb + BPT - 1) / BPT + 7) / 8));
+  dim3 block2(32, 8), grid2((unsigned)(((ns + SPT - 1) / SPT + 31) / 32), (unsigned)(((le - lb + BPT - 1) / BPT + 7) / 8));
   dim3 blockb(BOOK_NT), gridb((unsigned)A);
   cudaEvent_t e0, e1;
   CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
   double kms = 0.0, bms = 0.0, nev = (double)ns;  // one model evaluation per sample in the init kernel
-  double h2d = 0.0, d2h = 0.0;
+  double h2d = 0.0, d2h = 0.0, cms = 0.0;
   float ms = 0.0f;
+  int stage = 0;
   auto kbeg = [&] { CUDA_CHECK(cudaEventRecord(e0)); };
   auto kend = [&] {
     CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
@@ -565,22 +584,39 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   // copies inside the stage loop, counted
   auto up = [&](void* d, const void* s, size_t bytes) { CUDA_CHECK(cudaMemcpy(d, s, bytes, cudaMemcpyHostToDevice)); h2d += (double)bytes; };
   auto down = [&](void* d, const void* s, size_t bytes) { CUDA_CHECK(cudaMemcpy(d, s, bytes, cudaMemcpyDeviceToHost)); d2h += (double)bytes; };
+  // Sum of every rank's partial row sums, same bits on every rank: host buffers, reduce on rank 0, broadcast
+  auto combine = [&](T* d) {
+    if (!split) return;
+#ifdef USE_MPI
+    static_assert(sizeof(T) == sizeof(double), "MPI_DOUBLE");
+    auto t0 = std::chrono::steady_clock::now();
+    CUDA_CHECK(cudaMemcpy(hpart.data(), d, ns * sizeof(T), cudaMemcpyDeviceToHost));
+    MPI_Reduce(hpart.data(), hsum.data(), (int)ns, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Bcast(hsum.data(), (int)ns, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    CUDA_CHECK(cudaMemcpy(d, hsum.data(), ns * sizeof(T), cudaMemcpyHostToDevice));
+    cms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (stage > 0) { h2d += (double)(ns * sizeof(T)); d2h += (double)(ns * sizeof(T)); }
+#else
+    (void)d;
+#endif
+  };
 
   kbeg();
   if (cv == 0) {
     LAUNCH(cat_init_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, p.seed, nb);
   } else {
     LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 1);
-    launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
-    LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, nb);
+    launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le);
+    LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, lb, le);
   }
   kend();
+  combine(dllk);
 
-  int nactive = A, stage = 0;
+  int nactive = A;
   while (nactive > 0) {
     ++stage;
     if (gbook) {
-      if (check && stage == 1) {  // input of the bookkeeping, for the host comparison (not counted, check only)
+      if (check && root && stage == 1) {  // input of the bookkeeping, for the host comparison (not counted, check only)
         CUDA_CHECK(cudaMemcpy(hgrain.data(), dgrain, ns * E * sizeof(T), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(hllk.data(), dllk, ns * sizeof(T), cudaMemcpyDeviceToHost));
       }
@@ -590,7 +626,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
       bms += kend();
       std::swap(dgrain, dg2); std::swap(dabund, da2); std::swap(dllk, dl2);
       CUDA_CHECK(cudaMemset(dacc, 0, ns));
-      if (check && stage == 1) {
+      if (check && root && stage == 1) {
         std::vector<int> hsrc(ns);
         CUDA_CHECK(cudaMemcpy(hsrc.data(), dsrc, ns * sizeof(int), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(hbeta.data(), dbeta, A * sizeof(T), cudaMemcpyDeviceToHost));
@@ -657,14 +693,20 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     } else {
       for (int t = 0; t < o.nsteps - 1; t++) {
         LAUNCH(cat_propose_kernel<T>, grid, block, tb, dgrain, dyg, dya, dref, dflag, dchol, dactive, A, nm, stage, t, p.seed);
-        launch_grid<T>(cv, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, nb);
-        LAUNCH(cat_accept_kernel<T>, grid, block, dsq, dyg, dya, dflag, dgrain, dabund, dllk, dacc, dbeta, A, nm, E, L, nb,
+        launch_grid<T>(cv, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, lb, le);
+        if (split) {  // this rank's part of every row sum, then the sum over the ranks
+          LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dpart, A, nm, L, lb, le);
+          kend();
+          combine(dpart);
+          kbeg();
+        }
+        LAUNCH(cat_accept_kernel<T>, grid, block, dsq, dpart, dyg, dya, dflag, dgrain, dabund, dllk, dacc, dbeta, A, nm, E, L, nb,
                stage, t, p.seed);
       }
     }
     kend();
 
-    if (check && stage == 1) {  // replay stage 1 on the CPU in the same precision
+    if (check && root && stage == 1) {  // replay stage 1 on the CPU in the same precision
       CUDA_CHECK(cudaMemcpy(hllk.data(), dllk, ns * sizeof(T), cudaMemcpyDeviceToHost));
       const int na = std::min(A, 4);
       long bad = 0;
@@ -686,12 +728,26 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
       const std::vector<int> was(hactive);
       down(hactive.data(), dactive, A * sizeof(int));
       down(hev.data(), dev, A * sizeof(int));
+      double sev = 0.0;
       for (int a = 0; a < A; a++) {
         if (!was[a]) continue;
-        nev += hev[a];
+        sev += hev[a];
         st[a].stage = stage;
         if (!hactive[a]) --nactive;
       }
+      nev += sev;
+#ifdef USE_MPI
+      if (split) {  // every rank must have made the same decisions
+        auto t0 = std::chrono::steady_clock::now();
+        double mine[2] = {(double)nactive, sev}, all[2];
+        MPI_Allreduce(mine, all, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        cms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (all[0] != par.size * mine[0] || all[1] != par.size * mine[1]) {
+          fprintf(stderr, "rank %d: the ranks disagree after stage %d\n", par.rank, stage);
+          MPI_Abort(MPI_COMM_WORLD, 3);
+        }
+      }
+#endif
     } else {
       down(hacc.data(), dacc, ns);
       for (int a = 0; a < A; a++) {
@@ -721,38 +777,52 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   }
   run->kernel_ms = kms; run->book_ms = bms; run->evals = nev; run->h2d = h2d; run->d2h = d2h;
 
-  if (check && ref_llk) {  // the kernel's model on the reference's final samples
-    std::vector<T> rg(ref_grain->begin(), ref_grain->end()), ra(ref_abund->begin(), ref_abund->end());
+  if (check) {  // the kernel's model on the reference's final samples
+    std::vector<T> rg(ns * E), ra(ns * E);
+    if (root) { std::copy(ref_grain->begin(), ref_grain->end(), rg.begin()); std::copy(ref_abund->begin(), ref_abund->end(), ra.begin()); }
+#ifdef USE_MPI
+    if (split) {
+      MPI_Bcast(rg.data(), (int)(ns * E), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+      MPI_Bcast(ra.data(), (int)(ns * E), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    }
+#endif
+    const double cms0 = cms;
     CUDA_CHECK(cudaMemcpy(dgrain, rg.data(), ns * E * sizeof(T), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dabund, ra.data(), ns * E * sizeof(T), cudaMemcpyHostToDevice));
     if (cv == 0) {
       LAUNCH(cat_llk_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, nb);
     } else {
       LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 0);
-      launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
-      LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, nb);
+      launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, lb, le);
+      LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, lb, le);
+      combine(dllk);
     }
-    CUDA_CHECK(cudaMemcpy(hllk.data(), dllk, ns * sizeof(T), cudaMemcpyDeviceToHost));
-    double num = 0.0, den = 0.0;
-    for (size_t i = 0; i < ns; i++) {
-      double d = (double)hllk[i] - (*ref_llk)[i];
-      num += d * d; den += (*ref_llk)[i] * (*ref_llk)[i];
+    cms = cms0;
+    if (root) {
+      CUDA_CHECK(cudaMemcpy(hllk.data(), dllk, ns * sizeof(T), cudaMemcpyDeviceToHost));
+      double num = 0.0, den = 0.0;
+      for (size_t i = 0; i < ns; i++) {
+        double d = (double)hllk[i] - (*ref_llk)[i];
+        num += d * d; den += (*ref_llk)[i] * (*ref_llk)[i];
+      }
+      check->model_rel = std::sqrt(num / den);
     }
-    check->model_rel = std::sqrt(num / den);
   }
+  run->comm_ms = cms;
 
   CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
   cudaFree(dn); cudaFree(dk); cudaFree(drho); cudaFree(dl); cudaFree(dobs);
   cudaFree(dgrain); cudaFree(dabund); cudaFree(dllk); cudaFree(dbeta); cudaFree(dchol); cudaFree(dacc); cudaFree(dactive);
   cudaFree(dyg); cudaFree(dya); cudaFree(dref); cudaFree(dsq); cudaFree(dflag);
   cudaFree(dg2); cudaFree(da2); cudaFree(dl2); cudaFree(dcum); cudaFree(ddb); cudaFree(dcm2);
-  cudaFree(dpick); cudaFree(dsrc); cudaFree(dev);
+  cudaFree(dpick); cudaFree(dsrc); cudaFree(dev); cudaFree(dpart);
 }
 
-static void run_one(int cv, const Problem& pb, const Params& p, const CatOpts& o, bool bug, std::vector<CatResult>& out,
+static void run_one(int cv, const Problem& pb, const Params& p, const CatOpts& o, const CatPar& par, bool bug,
+                    std::vector<CatResult>& out,
                     CatRun* run, const std::vector<double>* rg, const std::vector<double>* ra,
                     const std::vector<double>* rl, CatCheck* check) {
-  gpu_catmip<double>(cv, pb, p, o, bug, out, run, rg, ra, rl, check);
+  gpu_catmip<double>(cv, pb, p, o, par, bug, out, run, rg, ra, rl, check);
 }
 
 static double median(std::vector<double> v) {
@@ -760,16 +830,24 @@ static double median(std::vector<double> v) {
   return (v.size() % 2) ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
 }
 
-// cversion < 0 runs every version against one reference run
-int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversion, int reps, bool skip_ref, bool bug,
-                const std::string& out_csv) {
+// cversion < 0 runs every version against one reference run; with MPI every rank runs this, rank 0 prints and checks
+int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, const CatPar& par, int cversion, int reps,
+                bool skip_ref, bool bug, const std::string& out_csv) {
   if (p.E < 2) { fprintf(stderr, "catmip needs E >= 2\n"); return 2; }
-  printf("PROBLEM method=catmip A=%d L=%d E=%d seed=%llu nm=%d nsteps=%d reps=%d%s\n", p.A, p.L, p.E,
+  const bool root = par.rank == 0;
+#ifdef USE_MPI
+  {
+    const int b0 = par.rank * (p.L / par.size) + std::min(par.rank, p.L % par.size);
+    printf("RANK rank=%d of %d gpu=%d of %d bands=%d..%d\n", par.rank, par.size, par.gpu, par.ngpu, b0,
+           b0 + p.L / par.size + (par.rank < p.L % par.size) - 1);
+  }
+#endif
+  if (root) printf("PROBLEM method=catmip A=%d L=%d E=%d seed=%llu nm=%d nsteps=%d reps=%d%s\n", p.A, p.L, p.E,
          (unsigned long long)p.seed, o.nm, o.nsteps, reps, bug ? " BUG_INJECTED" : "");
   std::vector<CatResult> ref, gpu;
   std::vector<double> rg, ra, rl;
   double cpu_ms = 0.0;
-  if (!skip_ref) {
+  if (!skip_ref && root) {
     auto t0 = std::chrono::steady_clock::now();
     reference_catmip(pb, p, o, ref, &rg, &ra, &rl);
     cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -781,21 +859,22 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
   int rc = 0;
   for (int cv = (cversion < 0 ? 0 : cversion); cv <= (cversion < 0 ? CAT_NVERSIONS - 1 : cversion); cv++) {
     if (cv == 4 && !TILE_FITS) {
-      printf("SKIP method=catmip cversion=4 does not fit in shared memory: SPT=%d BPT=%d MAX_E=%d needs %d of %d bytes\n",
+      if (root) printf("SKIP method=catmip cversion=4 does not fit in shared memory: SPT=%d BPT=%d MAX_E=%d needs %d of %d bytes\n",
              SPT, BPT, MAX_E, TILE_BYTES, 48 * 1024);
       rc = 1;
       continue;
     }
     CatCheck check;
-    std::vector<double> kms, ems, bks;
+    std::vector<double> kms, ems, bks, cms;
     CatRun run;
-    run_one(cv, pb, p, o, bug, gpu, &run, &rg, &ra, &rl, skip_ref ? nullptr : &check);  // warm-up, also does the checks
+    run_one(cv, pb, p, o, par, bug, gpu, &run, &rg, &ra, &rl, skip_ref ? nullptr : &check);  // warm-up, also does the checks
     for (int r = 0; r < reps; r++) {
       auto t0 = std::chrono::steady_clock::now();
-      run_one(cv, pb, p, o, bug, gpu, &run, nullptr, nullptr, nullptr, nullptr);
+      run_one(cv, pb, p, o, par, bug, gpu, &run, nullptr, nullptr, nullptr, nullptr);
       ems.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-      kms.push_back(run.kernel_ms); bks.push_back(run.book_ms);
+      kms.push_back(run.kernel_ms); bks.push_back(run.book_ms); cms.push_back(run.comm_ms);
     }
+    if (!root) continue;
     double stages = 0.0;
     for (const CatResult& r : gpu) stages += r.stages;
     printf("TIMING method=catmip cversion=%d kernel_median_ms=%.4f min_ms=%.4f max_ms=%.4f reps=%d mean_stages=%.1f "
@@ -804,6 +883,10 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
            stages / p.A, run.evals, median(kms) * 1e6 / run.evals);
     printf("BUS method=catmip cversion=%d bookkeeping=%s stage_loop_h2d_bytes=%.0f stage_loop_d2h_bytes=%.0f "
            "book_kernel_ms=%.4f\n", cv, (cv == 4 && !o.host_book) ? "gpu" : "host", run.h2d, run.d2h, median(bks));
+#ifdef USE_MPI
+    printf("SCALING method=catmip cversion=%d ranks=%d kernel_ms=%.4f comm_ms=%.4f comm_share=%.4f total_ms=%.4f\n", cv,
+           par.size, median(kms), median(cms), median(cms) / (median(kms) + median(cms)), median(kms) + median(cms));
+#endif
     if (!skip_ref) {
       // Identical chains expected in double, sampling noise in single
       double dmax = 0.0, lsum = 0.0, lref = 0.0;
@@ -835,7 +918,7 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
     }
   }
 
-  if (!out_csv.empty()) {
+  if (!out_csv.empty() && root) {
     FILE* f = fopen(out_csv.c_str(), "w");
     if (!f) { fprintf(stderr, "cannot write %s\n", out_csv.c_str()); return 2; }
     fprintf(f, "asteroid,class,stages,map_llk");

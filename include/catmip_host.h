@@ -11,6 +11,11 @@ struct CatOpts {
   bool host_book = false;  // --host-book: version 4 with the stage bookkeeping on the host
 };
 
+// MPI layout (version 7): this rank, the number of ranks, its GPU; one rank without MPI
+struct CatPar {
+  int rank = 0, size = 1, gpu = 0, ngpu = 1;
+};
+
 // One asteroid's sampler state between stages
 struct CatState {
   std::vector<double> llk;  // [nm]
