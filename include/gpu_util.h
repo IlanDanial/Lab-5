@@ -33,3 +33,16 @@ typedef unsigned long long u64;
     CUDA_CHECK(cudaGetLastError());                                                        \
   } while (0)
 #endif
+
+// One block per asteroid: BLOCK_FOR runs its body once in every thread, v = thread index
+#ifdef CPU_EMU  // threads run one after another, so thread 0 plays every thread of the block
+#define SHARED static thread_local
+#define BLOCK_BEGIN(tid) if ((tid) != 0) return
+#define BLOCK_FOR(v, tid, nth) for (int v = 0; v < (int)(nth); v++)
+#define BLOCK_SYNC()
+#else
+#define SHARED __shared__
+#define BLOCK_BEGIN(tid)
+#define BLOCK_FOR(v, tid, nth) for (int v = (tid), once_ = 1; once_; once_ = 0)
+#define BLOCK_SYNC() __syncthreads()
+#endif

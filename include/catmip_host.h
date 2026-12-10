@@ -8,6 +8,7 @@ constexpr int CAT_NVERSIONS = 5;  // GPU versions selectable with --cversion
 struct CatOpts {
   int nm = 2000;    // samples per asteroid (Nm in load_data.m)
   int nsteps = 10;  // Nsteps
+  bool host_book = false;  // --host-book: version 4 with the stage bookkeeping on the host
 };
 
 // One asteroid's sampler state between stages

@@ -284,6 +284,7 @@ int main(int argc, char** argv) {
     else if (s == "--input" && i + 1 < argc) input = argv[++i];
     else if (s == "--out" && i + 1 < argc) out_csv = argv[++i];
     else if (s == "--skip-ref") skip_ref = true;
+    else if (s == "--host-book") copts.host_book = true;
     else if (s == "--bug") bug = true;
     else if (s == "--info") info = true;
     else if (s == "--copy-test") copy = true;
