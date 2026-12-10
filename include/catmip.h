@@ -44,6 +44,16 @@ struct CatTab {
   int E, L, lref;                 // lref < 0: no normalization
 };
 
+// Band-only part of hapke_ssa: c = (1 - se)(1 - si), theta = exp(-a * grain)
+template <typename T>
+HD void cat_band_terms(T n, T k, T lambda_um, T* se, T* si, T* c, T* a) {
+  *se = ((n - 1) * (n - 1) + k * k) / ((n + 1) * (n + 1) + k * k) + (T)0.05;
+  *si = (T)1.014 - (T)4 / (n * (n + 1) * (n + 1));
+  *c = (1 - *se) * (1 - *si);
+  T n2m1 = n * n - 1;
+  *a = (T)(4.0 * 3.14159265358979323846) * k / lambda_um * ((T)(2.0 / 3.0) * (n * n - n2m1 * std::sqrt(n2m1) / n));
+}
+
 template <typename T>
 HD T cat_model_band(const CatTab<T>& tb, int l, const T* grain, const T* abund) {
   const int E = tb.E;

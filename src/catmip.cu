@@ -1,6 +1,8 @@
 // CATMIP on the GPU, double precision, stage bookkeeping stays on the host
 // Version 0: one thread per sample runs its whole chain
 // Version 1: data parallel, each Metropolis step is a sweep over the samples x bands grid
+// Version 2: version 1's kernels, the experiment is the SPT x BPT build setting
+// Version 3: the grid kernel reuses sample terms and band terms inside a thread
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -16,10 +18,10 @@ constexpr double ABUND_TOL = 0.06;   // mean abundance vs the reference, absolut
 constexpr double REPLAY_TOL = 0.01;  // share of samples allowed to differ after one replayed stage
 
 #ifndef SPT
-#define SPT 1  // samples per thread (version 1)
+#define SPT 1  // samples per thread (versions 1 to 3)
 #endif
 #ifndef BPT
-#define BPT 1  // bands per thread (version 1)
+#define BPT 1  // bands per thread (versions 1 to 3)
 #endif
 
 template <typename T>
@@ -118,6 +120,50 @@ __global__ void cat_grid_kernel(CatTab<T> tb, const T* obs, const T* grain, cons
   }
 }
 
+// Version 3. Same tile, but sample terms and band terms are computed once per thread and reused
+template <typename T>
+__global__ void cat_grid_reuse_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
+                                      const unsigned char* flag, T* sq, int A, int nm, int nb) {
+  size_t s0 = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * SPT;
+  int l0 = (blockIdx.y * blockDim.y + threadIdx.y) * BPT;
+  const size_t ns = (size_t)A * nm;
+  const int E = tb.E;
+  T f[SPT][MAX_E], g[SPT][MAX_E], rf[SPT];
+  int row[SPT];  // asteroid of each sample, -1 = skip
+  for (int i = 0; i < SPT; i++) {
+    size_t idx = s0 + i;
+    row[i] = -1;
+    rf[i] = 1;
+    if (idx >= ns || !flag[idx]) continue;
+    row[i] = (int)(idx / nm);
+    T sum = 0;
+    for (int e = 0; e < E; e++) {
+      g[i][e] = grain[idx * E + e];
+      f[i][e] = abund[idx * E + e] / (tb.rho[e] * g[i][e]);  // wtperctof.m
+      sum += f[i][e];
+    }
+    for (int e = 0; e < E; e++) f[i][e] /= sum;
+    rf[i] = ref[idx];
+  }
+  for (int j = 0; j < BPT; j++) {
+    int l = l0 + j;
+    if (l >= nb) break;
+    T se[MAX_E], si[MAX_E], c[MAX_E], a[MAX_E];
+    for (int e = 0; e < E; e++)
+      cat_band_terms(tb.n[(size_t)l * E + e], tb.k[(size_t)l * E + e], tb.lambda[l], &se[e], &si[e], &c[e], &a[e]);
+    for (int i = 0; i < SPT; i++) {
+      if (row[i] < 0) continue;
+      T w = 0;
+      for (int e = 0; e < E; e++) {
+        T th = std::exp(-a[e] * g[i][e]);
+        w += f[i][e] * (se[e] + c[e] * th / (1 - si[e] * th));
+      }
+      T d = obs[(size_t)row[i] * tb.L + l] - hapke_reflectance(w) / rf[i];
+      sq[(s0 + i) * tb.L + l] = d * d;
+    }
+  }
+}
+
 // Row sums of sq in band order, as log likelihoods
 template <typename T>
 __global__ void cat_rowsum_kernel(const T* sq, T* llk, int A, int nm, int L, int nb) {
@@ -162,6 +208,16 @@ static T* dev_upload(const std::vector<T>& h) {
   return p;
 }
 
+template <typename T>
+static void launch_grid(int cv, dim3 grid, dim3 block, CatTab<T> tb, const T* obs, const T* grain, const T* abund,
+                        const T* ref, const unsigned char* flag, T* sq, int A, int nm, int nb) {
+  if (cv == 3) {
+    LAUNCH(cat_grid_reuse_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+  } else {
+    LAUNCH(cat_grid_kernel<T>, grid, block, tb, obs, grain, abund, ref, flag, sq, A, nm, nb);
+  }
+}
+
 struct CatCheck {
   double model_rel = 0.0;   // kernel vs CPU log likelihoods on the reference samples
   double replay_bad = 0.0;  // share of samples that differ from a CPU replay of stage 1
@@ -195,10 +251,10 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
   std::vector<double> dg((size_t)nm * E);
 
   dim3 block(256), grid((unsigned)((ns + 255) / 256));
-  // Version 1: proposals, normalizers, evaluate flags, squared residuals [sample][band]
+  // Versions 1 to 3: proposals, normalizers, evaluate flags, squared residuals [sample][band]
   T *dyg = nullptr, *dya = nullptr, *dref = nullptr, *dsq = nullptr;
   unsigned char* dflag = nullptr;
-  if (cv == 1) {
+  if (cv >= 1) {
     dyg = dev_alloc<T>(ns * E); dya = dev_alloc<T>(ns * E); dref = dev_alloc<T>(ns); dsq = dev_alloc<T>(ns * L);
     dflag = dev_alloc<unsigned char>(ns);
   }
@@ -214,7 +270,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     LAUNCH(cat_init_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, p.seed, nb);
   } else {
     LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 1);
-    LAUNCH(cat_grid_kernel<T>, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
+    launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
     LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, nb);
   }
   CUDA_CHECK(cudaEventRecord(e1)); CUDA_CHECK(cudaEventSynchronize(e1));
@@ -262,7 +318,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
     } else {
       for (int t = 0; t < o.nsteps - 1; t++) {
         LAUNCH(cat_propose_kernel<T>, grid, block, tb, dgrain, dyg, dya, dref, dflag, dchol, dactive, A, nm, stage, t, p.seed);
-        LAUNCH(cat_grid_kernel<T>, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, nb);
+        launch_grid<T>(cv, grid2, block2, tb, dobs, dyg, dya, dref, dflag, dsq, A, nm, nb);
         LAUNCH(cat_accept_kernel<T>, grid, block, dsq, dyg, dya, dflag, dgrain, dabund, dllk, dacc, dbeta, A, nm, E, L, nb,
                stage, t, p.seed);
       }
@@ -318,7 +374,7 @@ static void gpu_catmip(int cv, const Problem& pb, const Params& p, const CatOpts
       LAUNCH(cat_llk_kernel<T>, grid, block, tb, dobs, dgrain, dabund, dllk, A, nm, nb);
     } else {
       LAUNCH(cat_setup_kernel<T>, grid, block, tb, dgrain, dabund, dref, dflag, A, nm, p.seed, 0);
-      LAUNCH(cat_grid_kernel<T>, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
+      launch_grid<T>(cv, grid2, block2, tb, dobs, dgrain, dabund, dref, dflag, dsq, A, nm, nb);
       LAUNCH(cat_rowsum_kernel<T>, grid, block, dsq, dllk, A, nm, L, nb);
     }
     CUDA_CHECK(cudaMemcpy(hllk.data(), dllk, ns * sizeof(T), cudaMemcpyDeviceToHost));
