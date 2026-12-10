@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include "hapke.h"
 #include "problem.h"
 
 static bool read_floats(const std::string& path, std::vector<float>& v, size_t count) {
@@ -25,6 +26,10 @@ bool load_problem(const std::string& dir, const Params& p, Problem& pb) {
   pb.normalize = !(meta >> flag && flag == "absolute");
   if (p.A < 1 || p.A > At || p.L < 2 || p.L > Lt || p.E < 1 || p.E > Et || p.K < 1) {
     fprintf(stderr, "sizes out of range: need 1 <= A <= %d, 2 <= L <= %d, 1 <= E <= %d, K >= 1\n", At, Lt, Et);
+    return false;
+  }
+  if (p.E > MAX_E) {
+    fprintf(stderr, "E = %d is above the built capacity of %d minerals: rebuild with EXTRA=-DMAX_E=%d\n", p.E, MAX_E, p.E);
     return false;
   }
   std::vector<float> spec, nk;

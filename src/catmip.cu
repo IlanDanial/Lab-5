@@ -4,6 +4,7 @@
 // Version 2: version 1's kernels, the experiment is the SPT x BPT build setting
 // Version 3: the grid kernel reuses sample terms and band terms inside a thread
 // Version 4: sample terms and band terms computed once per block, in shared memory
+// Version 5: version 4 with the per-thread arrays sized for 6 minerals (MAX_E), not 16
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -24,14 +25,11 @@ constexpr double REPLAY_TOL = 0.01;  // share of samples allowed to differ after
 #ifndef BPT
 #define BPT 1  // bands per thread (versions 1 to 4)
 #endif
-#ifndef TILE_E
-#define TILE_E 6  // minerals in the shared-memory layout of version 4
-#endif
 
 // Version 4 tile: one block of 32 x 8 threads covers 32*SPT samples x 8*BPT bands
 constexpr int TILE_SAMPLES = 32 * SPT, TILE_BANDS = 8 * BPT;
-constexpr int TILE_SW = 2 * TILE_E + 1;  // doubles per sample: f, g, normalizer
-constexpr int TILE_BYTES = TILE_BANDS * TILE_E * 4 * 8 + TILE_SAMPLES * (TILE_SW * 8 + 4);
+constexpr int TILE_SW = 2 * MAX_E + 1;  // doubles per sample: f, g, normalizer
+constexpr int TILE_BYTES = TILE_BANDS * MAX_E * 4 * 8 + TILE_SAMPLES * (TILE_SW * 8 + 4);
 constexpr bool TILE_FITS = TILE_BYTES <= 48 * 1024;  // default shared memory per block
 constexpr int TILE_NS = TILE_FITS ? TILE_SAMPLES : 1, TILE_NB = TILE_FITS ? TILE_BANDS : 1;
 
@@ -180,10 +178,10 @@ template <typename T>
 __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain, const T* abund, const T* ref,
                                      const unsigned char* flag, T* sq, int A, int nm, int nb) {
 #ifdef CPU_EMU
-  static T shb[TILE_NB * TILE_E * 4], shs[TILE_NS * TILE_SW];
+  static T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
   static int shrow[TILE_NS];
 #else
-  __shared__ T shb[TILE_NB * TILE_E * 4], shs[TILE_NS * TILE_SW];
+  __shared__ T shb[TILE_NB * MAX_E * 4], shs[TILE_NS * TILE_SW];
   __shared__ int shrow[TILE_NS];  // asteroid of each sample, -1 = skip
 #endif
   if (!TILE_FITS) return;  // never launched in that case, see catmip_main
@@ -200,13 +198,13 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
     for (int it = tid; it < TILE_BANDS * E; it += nth) {
       int jb = it / E, e = it % E, l = l0 + jb;
       if (l >= nb) continue;
-      T* b = shb + (jb * TILE_E + e) * 4;  // se, si, c, a
+      T* b = shb + (jb * MAX_E + e) * 4;  // se, si, c, a
       cat_band_terms(tb.n[(size_t)l * E + e], tb.k[(size_t)l * E + e], tb.lambda[l], b, b + 1, b + 2, b + 3);
     }
     for (int it = tid; it < TILE_SAMPLES; it += nth) {
       size_t idx = s0 + it;
       T* f = shs + it * TILE_SW;
-      T* g = f + TILE_E;
+      T* g = f + MAX_E;
       shrow[it] = -1;
       if (idx >= ns || !flag[idx]) continue;
       shrow[it] = (int)(idx / nm);
@@ -217,7 +215,7 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
         sum += f[e];
       }
       for (int e = 0; e < E; e++) f[e] /= sum;
-      f[2 * TILE_E] = ref[idx];
+      f[2 * MAX_E] = ref[idx];
     }
   }
 #ifndef CPU_EMU
@@ -226,18 +224,18 @@ __global__ void cat_grid_tile_kernel(CatTab<T> tb, const T* obs, const T* grain,
   for (int j = 0; j < BPT; j++) {
     int jb = threadIdx.y * BPT + j, l = l0 + jb;
     if (l >= nb) break;
-    const T* b = shb + jb * TILE_E * 4;
+    const T* b = shb + jb * MAX_E * 4;
     for (int i = 0; i < SPT; i++) {
       int is = threadIdx.x * SPT + i;
       if (shrow[is] < 0) continue;
       const T* f = shs + is * TILE_SW;
-      const T* g = f + TILE_E;
+      const T* g = f + MAX_E;
       T w = 0;
       for (int e = 0; e < E; e++) {
         T th = std::exp(-b[e * 4 + 3] * g[e]);
         w += f[e] * (b[e * 4] + b[e * 4 + 2] * th / (1 - b[e * 4 + 1] * th));
       }
-      T d = obs[(size_t)shrow[is] * tb.L + l] - hapke_reflectance(w) / f[2 * TILE_E];
+      T d = obs[(size_t)shrow[is] * tb.L + l] - hapke_reflectance(w) / f[2 * MAX_E];
       sq[(s0 + is) * tb.L + l] = d * d;
     }
   }
@@ -504,9 +502,9 @@ int catmip_main(const Problem& pb, const Params& p, const CatOpts& o, int cversi
 
   int rc = 0;
   for (int cv = (cversion < 0 ? 0 : cversion); cv <= (cversion < 0 ? CAT_NVERSIONS - 1 : cversion); cv++) {
-    if (cv == 4 && (!TILE_FITS || p.E > TILE_E)) {
-      printf("SKIP method=catmip cversion=4 does not fit in shared memory: SPT=%d BPT=%d E=%d TILE_E=%d needs %d of %d bytes\n",
-             SPT, BPT, p.E, TILE_E, TILE_BYTES, 48 * 1024);
+    if (cv == 4 && !TILE_FITS) {
+      printf("SKIP method=catmip cversion=4 does not fit in shared memory: SPT=%d BPT=%d MAX_E=%d needs %d of %d bytes\n",
+             SPT, BPT, MAX_E, TILE_BYTES, 48 * 1024);
       rc = 1;
       continue;
     }

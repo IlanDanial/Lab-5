@@ -9,7 +9,10 @@
 #define HD inline
 #endif
 
-constexpr int MAX_E = 16;
+#ifndef MAX_E
+#define MAX_E 6  // mineral capacity: sizes every per-thread array and the version 4 tile
+#endif
+static_assert(MAX_E >= 2 && MAX_E <= 16, "the random number slots in catmip.h leave room for 16 minerals");
 // RELAB geometry: incidence 30 deg, emission 0 deg
 constexpr double MU0 = 0.8660254037844386;
 constexpr double MU = 1.0;
