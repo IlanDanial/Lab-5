@@ -4,6 +4,7 @@
 //   catmip (default, K unused): [--cversion V, default all] [--nm 2000] [--nsteps 10]
 //   brute: [--version 0-3, default 3]
 // Built with USE_MPI (make mpi): mpirun -np X ./asteroid_mpi ..., one GPU per rank, catmip version 4 path only
+//   make nccl: asteroid_nccl, same with the exchange on the GPUs; [--bug-comm] leaves the exchange out
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -289,6 +290,7 @@ static int run_main(int argc, char** argv, const CatPar& par) {
     else if (s == "--out" && i + 1 < argc) out_csv = argv[++i];
     else if (s == "--skip-ref") skip_ref = true;
     else if (s == "--host-book") copts.host_book = true;
+    else if (s == "--bug-comm") copts.bug_comm = true;
     else if (s == "--bug") bug = true;
     else if (s == "--info") info = true;
     else if (s == "--copy-test") copy = true;
@@ -393,7 +395,25 @@ int main(int argc, char** argv) {
   par.gpu = local % par.ngpu;
   CUDA_CHECK(cudaSetDevice(par.gpu));
 #endif
+#ifdef USE_NCCL
+  // every kernel and every exchange goes into one stream; MPI only hands out the NCCL id
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  launch_stream = stream;
+  ncclComm_t comm = nullptr;
+  if (par.size > 1) {
+    ncclUniqueId id;
+    memset(&id, 0, sizeof(id));
+    if (par.rank == 0) NCCL_CHECK(ncclGetUniqueId(&id));
+    MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);
+    NCCL_CHECK(ncclCommInitRank(&comm, par.size, id, par.rank));
+    par.nccl = comm;
+  }
+#endif
   int rc = run_main(argc, argv, par);
+#ifdef USE_NCCL
+  if (comm) ncclCommDestroy(comm);
+#endif
 #ifdef USE_MPI
   MPI_Finalize();
 #endif

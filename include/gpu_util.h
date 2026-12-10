@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 typedef unsigned long long u64;
+extern cudaStream_t launch_stream;  // every LAUNCH goes into this stream, 0 = default
 
 #define CUDA_CHECK(call)                                                                   \
   do {                                                                                     \
@@ -14,6 +15,18 @@ typedef unsigned long long u64;
       exit(1);                                                                             \
     }                                                                                      \
   } while (0)
+
+#ifdef USE_NCCL
+#include <nccl.h>
+#define NCCL_CHECK(call)                                                                   \
+  do {                                                                                     \
+    ncclResult_t res_ = (call);                                                            \
+    if (res_ != ncclSuccess) {                                                             \
+      fprintf(stderr, "NCCL error: %s (%s:%d)\n", ncclGetErrorString(res_), __FILE__, __LINE__); \
+      exit(1);                                                                             \
+    }                                                                                      \
+  } while (0)
+#endif
 
 #ifdef CPU_EMU  // CPU test build
 #define LAUNCH(kern, grid, block, ...)                                                     \
@@ -29,7 +42,7 @@ typedef unsigned long long u64;
 #else
 #define LAUNCH(kern, grid, block, ...)                                                     \
   do {                                                                                     \
-    kern<<<(grid), (block)>>>(__VA_ARGS__);                                                \
+    kern<<<(grid), (block), 0, launch_stream>>>(__VA_ARGS__);                                                \
     CUDA_CHECK(cudaGetLastError());                                                        \
   } while (0)
 #endif

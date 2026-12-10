@@ -8,12 +8,14 @@ constexpr int CAT_NVERSIONS = 5;  // GPU versions selectable with --cversion
 struct CatOpts {
   int nm = 2000;    // samples per asteroid (Nm in load_data.m)
   int nsteps = 10;  // Nsteps
+  bool bug_comm = false;   // --bug-comm: the ranks do not add their row sums (2 or more ranks)
   bool host_book = false;  // --host-book: version 4 with the stage bookkeeping on the host
 };
 
 // MPI layout (version 7): this rank, the number of ranks, its GPU; one rank without MPI
 struct CatPar {
   int rank = 0, size = 1, gpu = 0, ngpu = 1;
+  void* nccl = nullptr;  // ncclComm_t in the NCCL build
 };
 
 // One asteroid's sampler state between stages

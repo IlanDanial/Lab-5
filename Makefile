@@ -21,5 +21,14 @@ mpi: asteroid_mpi
 asteroid_mpi: $(SRC) $(HEADERS)
 	$(NVCC) $(NVFLAGS) $(EXTRA) -DUSE_MPI -ccbin $(MPICXX) $(SRC) -o $@
 
+# Same with the exchange on the GPUs. If nccl.h is not on the default path, set NCCL_HOME.
+NCCL_HOME ?=
+NCCL_FLAGS = $(if $(NCCL_HOME),-I$(NCCL_HOME)/include -L$(NCCL_HOME)/lib) -lnccl
+
+nccl: asteroid_nccl
+
+asteroid_nccl: $(SRC) $(HEADERS)
+	$(NVCC) $(NVFLAGS) $(EXTRA) -DUSE_MPI -DUSE_NCCL -ccbin $(MPICXX) $(SRC) $(NCCL_FLAGS) -o $@
+
 clean:
 	rm -f asteroid asteroid_*
